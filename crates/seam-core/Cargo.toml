@@ -18,3 +18,5 @@ tree-sitter-rust.workspace = true
 tree-sitter-javascript.workspace = true
 streaming-iterator.workspace = true
 regex.workspace = true
+tree-sitter-python = "0.25.0"
+tree-sitter-go = "0.25.0"

@@ -10,6 +10,9 @@ pub enum Lang {
     Sql,
     Env,
     Yaml,
+    Python,
+    Go,
+    Prisma,
 }
 
 impl Lang {
@@ -21,6 +24,9 @@ impl Lang {
             Lang::Sql => "sql",
             Lang::Env => "env",
             Lang::Yaml => "yaml",
+            Lang::Python => "python",
+            Lang::Go => "go",
+            Lang::Prisma => "prisma",
         }
     }
 }
@@ -36,6 +42,9 @@ pub fn lang_for(path: &Path) -> Option<Lang> {
         Some("js") | Some("jsx") | Some("mjs") | Some("cjs") => Some(Lang::Js),
         Some("sql") => Some(Lang::Sql),
         Some("yml") | Some("yaml") => Some(Lang::Yaml),
+        Some("py") => Some(Lang::Python),
+        Some("go") => Some(Lang::Go),
+        Some("prisma") => Some(Lang::Prisma),
         _ => None,
     }
 }

@@ -74,7 +74,7 @@ fn check_fields(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
         .collect();
     let producer_fields: Vec<&ContractNode> = nodes
         .iter()
-        .filter(|n| n.kind == NodeKind::JsonField && n.lang == "rust" && n.name.contains('.'))
+        .filter(|n| n.kind == NodeKind::JsonField && matches!(n.lang.as_str(), "rust" | "python" | "go") && n.name.contains('.'))
         .collect();
     let consumer_fields: Vec<&ContractNode> = nodes
         .iter()
@@ -83,7 +83,7 @@ fn check_fields(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
 
     for cf in &consumer_fields {
         let Some((sname, field)) = cf.name.split_once('.') else { continue };
-        let Some(ps) = structs.iter().find(|s| s.lang == "rust" && s.name == sname) else { continue };
+        let Some(ps) = structs.iter().find(|s| matches!(s.lang.as_str(), "rust" | "python" | "go") && s.name == sname) else { continue };
         let prod = producer_fields
             .iter()
             .find(|f| f.shape == sname && f.name.split_once('.').map(|(_, w)| w) == Some(field));
@@ -96,7 +96,7 @@ fn check_fields(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
                 consumer: Some(cf.node_ref()),
             }),
             Some(p) => {
-                if let (Some(a), Some(b)) = (rust_json_type(&p.detail), ts_json_type(&cf.detail)) {
+                if let (Some(a), Some(b)) = (json_type(&p.lang, &p.detail), json_type(&cf.lang, &cf.detail)) {
                     if a != b {
                         out.push(Mismatch {
                             kind: MismatchKind::TypeMismatch,
@@ -222,6 +222,51 @@ fn ts_json_type(ty: &str) -> Option<&'static str> {
         "number" | "bigint" => "number",
         "boolean" => "boolean",
         "object" => "object",
+        _ => return None,
+    })
+}
+
+/// Map a producer/consumer field type to a JSON type per language.
+fn json_type(lang: &str, ty: &str) -> Option<&'static str> {
+    match lang {
+        "rust" => rust_json_type(ty),
+        "python" => py_json_type(ty),
+        "go" => go_json_type(ty),
+        _ => ts_json_type(ty),
+    }
+}
+
+fn py_json_type(ty: &str) -> Option<&'static str> {
+    let t = ty.trim();
+    const LISTY: [&str; 8] = ["list", "List", "tuple", "Tuple", "set", "Set", "Sequence", "Iterable"];
+    const DICTY: [&str; 3] = ["dict", "Dict", "Mapping"];
+    if LISTY.iter().any(|p| t.starts_with(p)) || t.ends_with("[]") {
+        return Some("array");
+    }
+    if DICTY.iter().any(|p| t.starts_with(p)) {
+        return Some("object");
+    }
+    Some(match t.split('[').next().unwrap_or(t).trim() {
+        "str" => "string",
+        "bool" => "boolean",
+        "int" | "float" | "Decimal" | "complex" => "number",
+        _ => return None,
+    })
+}
+
+fn go_json_type(ty: &str) -> Option<&'static str> {
+    let t = ty.trim().trim_start_matches('*');
+    if t.starts_with("[]") {
+        return Some("array");
+    }
+    if t.starts_with("map[") {
+        return Some("object");
+    }
+    Some(match t {
+        "string" => "string",
+        "bool" => "boolean",
+        "int" | "int8" | "int16" | "int32" | "int64" | "uint" | "uint8" | "uint16" | "uint32" | "uint64"
+        | "uintptr" | "float32" | "float64" | "byte" | "rune" | "any" => "number",
         _ => return None,
     })
 }

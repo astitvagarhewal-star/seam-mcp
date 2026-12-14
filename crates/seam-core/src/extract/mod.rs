@@ -1,6 +1,9 @@
 //! Per-language extractors: turn file text into normalized `ContractNode`s.
 
 pub mod env;
+pub mod go;
+pub mod prisma;
+pub mod python;
 pub mod rust;
 pub mod sql;
 pub mod ts;
@@ -19,6 +22,9 @@ pub fn extract_file(rel: &str, text: &str) -> Vec<ContractNode> {
         Some(Lang::Sql) => sql::extract_sql_file(rel, text, &mut out),
         Some(Lang::Env) => env::extract_env_file(rel, text, &mut out),
         Some(Lang::Yaml) => env::extract_yaml_file(rel, text, &mut out),
+        Some(Lang::Python) => python::extract(rel, text, &mut out),
+        Some(Lang::Go) => go::extract(rel, text, &mut out),
+        Some(Lang::Prisma) => prisma::extract(rel, text, &mut out),
         None => {}
     }
     out

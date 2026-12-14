@@ -131,13 +131,13 @@ pub struct Mismatch {
     pub consumer: Option<NodeRef>,
 }
 
-/// Normalize a route path into segments; dynamic segments (`{id}`, `${id}`, `:id`) become `*`.
+/// Normalize a route path into segments; dynamic segments (`{id}`, `${id}`, `:id`, `<id>`) become `*`.
 pub fn normalize_route_path(path: &str) -> Vec<String> {
     path.split('/')
         .map(|s| s.trim().trim_matches(|c| c == '"' || c == '\'' || c == '`'))
         .filter(|s| !s.is_empty())
         .map(|s| {
-            if s.starts_with('{') || s.starts_with('$') || s.starts_with(':') || s == "*" {
+            if s.starts_with('{') || s.starts_with('$') || s.starts_with(':') || s.starts_with('<') || s == "*" {
                 "*".to_string()
             } else {
                 s.to_string()

@@ -10,6 +10,7 @@ use tree_sitter::{Node, Parser, Query, QueryCursor};
 const HTTP_METHODS: [&str; 8] = ["get", "post", "put", "delete", "patch", "head", "options", "trace"];
 
 static RE_STRING_IN_TOKENS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""([^"]*)""#).unwrap());
+static RE_RAW_STRING_IN_TOKENS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r##"r#+"(.*?)"#+"##).unwrap());
 static RE_SERDE_RENAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"rename\s*=\s*"([^"]+)""#).unwrap());
 
 pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
@@ -174,26 +175,42 @@ fn handle_call(file: &str, text: &str, call: Node, out: &mut Vec<ContractNode>) 
     }
 }
 
-/// `env!("KEY")` / `option_env!("KEY")` macros.
+/// `env!("KEY")` / `option_env!("KEY")` macros, and sqlx `query!` / `query_as!` /
+/// `query_scalar!` / ... raw SQL strings (SqlRef consumers).
 fn handle_macro(file: &str, text: &str, mac: Node, out: &mut Vec<ContractNode>) {
     let bytes = text.as_bytes();
     let Some(name_node) = mac.child(0) else { return };
     let name = text_of(name_node, bytes);
-    if name != "env" && name != "option_env" {
-        return;
-    }
+    let last_seg = name.rsplit("::").next().unwrap_or(name.as_str());
     let Some(tokens) = mac.child(1) else { return };
     let tokens_text = text_of(tokens, bytes);
-    if let Some(cap) = RE_STRING_IN_TOKENS.captures(&tokens_text) {
-        out.push(ContractNode::new(
-            NodeKind::EnvRead,
-            "rust",
-            file,
-            mac.start_position().row as u32 + 1,
-            cap[1].to_string(),
-            "env!".to_string(),
-            String::new(),
-        ));
+
+    if last_seg == "env" || last_seg == "option_env" {
+        if let Some(cap) = RE_STRING_IN_TOKENS.captures(&tokens_text) {
+            out.push(ContractNode::new(
+                NodeKind::EnvRead,
+                "rust",
+                file,
+                mac.start_position().row as u32 + 1,
+                cap[1].to_string(),
+                "env!".to_string(),
+                String::new(),
+            ));
+        }
+        return;
+    }
+
+    if last_seg.starts_with("query") {
+        let inner = RE_RAW_STRING_IN_TOKENS
+            .captures(&tokens_text)
+            .and_then(|c| c.get(1))
+            .or_else(|| RE_STRING_IN_TOKENS.captures(&tokens_text).and_then(|c| c.get(1)))
+            .map(|m| m.as_str());
+        if let Some(inner) = inner {
+            if sql::looks_like_sql(inner) {
+                sql::push_sql_string_refs(file, "rust", text, mac.start_position().row as u32 + 1, inner, out);
+            }
+        }
     }
 }
 
