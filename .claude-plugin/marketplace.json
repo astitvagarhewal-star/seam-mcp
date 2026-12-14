@@ -1,0 +1,16 @@
+{
+  "name": "seam-mcp-marketplace",
+  "owner": {
+    "name": "your-github-username"
+  },
+  "description": "Self-hosted marketplace for seam-mcp: cross-boundary wire-contract drift detection for full-stack repos.",
+  "plugins": [
+    {
+      "name": "seam-mcp",
+      "source": "./",
+      "description": "Rust MCP server + hook + skill that catches renamed API fields, missing endpoints, dropped SQL columns, and missing env vars the moment an edit breaks them.",
+      "version": "0.1.0",
+      "license": "MIT"
+    }
+  ]
+}

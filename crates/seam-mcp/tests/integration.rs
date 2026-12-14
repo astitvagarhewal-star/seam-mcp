@@ -1,0 +1,259 @@
+//! Integration tests against examples/broken-fullstack (copied to a temp dir):
+//! verify_seams accuracy, trace_seam, find_dead_contracts, seam_map, the
+//! hook-post-edit lifecycle, and an MCP stdio tools/list + tools/call smoke test.
+
+use seam_core::db::Store;
+use seam_core::diff;
+use seam_core::ir::{ContractNode, MismatchKind, NodeKind};
+use seam_mcp::hook::handle_payload;
+use std::path::{Path, PathBuf};
+
+fn fixture_src() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/broken-fullstack")
+        .canonicalize()
+        .unwrap()
+}
+
+fn copy_dir(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for e in std::fs::read_dir(src).unwrap() {
+        let e = e.unwrap();
+        let name = e.file_name();
+        if name == ".seam" || name == ".git" {
+            continue;
+        }
+        let p = e.path();
+        if p.is_dir() {
+            copy_dir(&p, &dst.join(&name));
+        } else {
+            std::fs::copy(&p, dst.join(&name)).unwrap();
+        }
+    }
+}
+
+fn temp_fixture(tag: &str) -> PathBuf {
+    let dst = std::env::temp_dir().join(format!("seam-mcp-test-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dst);
+    copy_dir(&fixture_src(), &dst);
+    dst
+}
+
+fn indexed(root: &Path) -> Vec<ContractNode> {
+    let mut store = Store::open(root).unwrap();
+    store.index_repo().unwrap();
+    store.all_nodes().unwrap()
+}
+
+fn line_of(root: &Path, rel: &str, needle: &str) -> u32 {
+    let text = std::fs::read_to_string(root.join(rel)).unwrap();
+    text.lines().position(|l| l.contains(needle)).unwrap() as u32 + 1
+}
+
+#[test]
+fn verify_catches_all_four_seeded_bugs_with_exact_file_line() {
+    let root = temp_fixture("verify");
+    let nodes = indexed(&root);
+    let mm = diff::verify(&nodes);
+    let errors = diff::severity_filter(mm.clone(), Some("error"));
+    let kinds: Vec<MismatchKind> = errors.iter().map(|m| m.kind).collect();
+    assert_eq!(errors.len(), 4, "expected 4 errors, got {kinds:?}");
+    for k in [
+        MismatchKind::FieldRemoved,
+        MismatchKind::MissingEndpoint,
+        MismatchKind::MissingEnvKey,
+        MismatchKind::SchemaColumnDrift,
+    ] {
+        assert!(kinds.contains(&k), "missing {k:?} in {kinds:?}");
+    }
+
+    let fr = errors.iter().find(|m| m.kind == MismatchKind::FieldRemoved).unwrap();
+    let c = fr.consumer.as_ref().unwrap();
+    assert!(c.file.ends_with("frontend/src/api.ts"), "consumer file: {}", c.file);
+    assert_eq!(c.line, line_of(&root, "frontend/src/api.ts", "totalAmount"));
+    assert!(fr.producer.as_ref().unwrap().file.ends_with("backend/src/models.rs"));
+
+    let me = errors.iter().find(|m| m.kind == MismatchKind::MissingEndpoint).unwrap();
+    assert_eq!(me.consumer.as_ref().unwrap().line, line_of(&root, "frontend/src/api.ts", "axios.delete"));
+    assert!(me.consumer.as_ref().unwrap().name.starts_with("DELETE /api/orders"));
+
+    let mk = errors.iter().find(|m| m.kind == MismatchKind::MissingEnvKey).unwrap();
+    assert_eq!(mk.consumer.as_ref().unwrap().name, "API_KEY");
+    assert_eq!(mk.consumer.as_ref().unwrap().line, line_of(&root, "backend/src/main.rs", "var(\"API_KEY\")"));
+
+    let sc = errors.iter().find(|m| m.kind == MismatchKind::SchemaColumnDrift).unwrap();
+    assert!(sc.consumer.as_ref().unwrap().file.ends_with("backend/src/db.rs"));
+    assert_eq!(sc.consumer.as_ref().unwrap().line, line_of(&root, "backend/src/db.rs", "SELECT id, name"));
+    assert!(sc.producer.as_ref().unwrap().file.ends_with("migrations/002_drop_name.sql"));
+
+    // warnings still surfaced at full severity
+    assert!(mm.iter().any(|m| m.kind == MismatchKind::OrphanEnvVar && m.producer.as_ref().unwrap().name == "LEGACY_FEATURE_FLAG"));
+}
+
+#[test]
+fn trace_seam_shows_full_blast_radius() {
+    let root = temp_fixture("trace");
+    let nodes = indexed(&root);
+    let t = diff::trace(&nodes, "/api/orders", None);
+    assert!(t.producers.iter().any(|n| n.kind == NodeKind::Route && n.name.contains("/api/orders")));
+    assert!(t.consumers.iter().any(|n| n.kind == NodeKind::FetchCall && n.name.contains("/api/orders")));
+
+    let t = diff::trace(&nodes, "totalAmount", None);
+    assert!(t.consumers.iter().any(|n| n.name == "OrderResponse.totalAmount"));
+
+    let t = diff::trace(&nodes, "users.name", None);
+    assert!(t.producers.iter().any(|n| n.kind == NodeKind::Column && n.name == "users.name"));
+    assert!(t.consumers.iter().any(|n| n.kind == NodeKind::SqlRef && n.name == "users.name"));
+}
+
+#[test]
+fn dead_contracts_and_seam_map() {
+    let root = temp_fixture("dead");
+    let nodes = indexed(&root);
+    let dead = diff::dead_contracts(&nodes);
+    assert!(dead.iter().any(|d| d.kind == "unused_route" && d.node.name.contains("/api/health")));
+    assert!(dead.iter().any(|d| d.kind == "fetch_without_route" && d.node.name.starts_with("DELETE")));
+    assert!(dead.iter().any(|d| d.kind == "unused_env_key" && d.node.name == "LEGACY_FEATURE_FLAG"));
+
+    let map = diff::seam_map(&nodes);
+    assert!(map.totals.get("route").copied().unwrap_or(0) >= 4);
+    assert!(map.totals.get("fetch_call").copied().unwrap_or(0) >= 2);
+    assert!(map.totals.get("env_key").copied().unwrap_or(0) >= 5);
+    assert!(map.boundaries.iter().all(|b| b.producers > 0 && b.consumers > 0));
+}
+
+fn hook_payload(root: &Path, rel: &str) -> String {
+    serde_json::json!({
+        "cwd": root,
+        "tool_name": "Edit",
+        "tool_input": { "file_path": root.join(rel) }
+    })
+    .to_string()
+}
+
+#[test]
+fn hook_warns_on_broken_edit_and_goes_silent_after_fixes() {
+    let root = temp_fixture("hook");
+    let _ = indexed(&root); // initial full index
+
+    // 1. editing api.ts surfaces FIELD_REMOVED + MISSING_ENDPOINT
+    let out = handle_payload(&hook_payload(&root, "frontend/src/api.ts")).unwrap();
+    assert!(out.contains("FIELD_REMOVED"), "hook out: {out}");
+    assert!(out.contains("MISSING_ENDPOINT"), "hook out: {out}");
+    assert!(out.contains("frontend/src/api.ts:8"), "hook out: {out}");
+    assert!(out.lines().count() <= 10, "hook output must stay under 10 lines");
+
+    // fix api.ts: total_amount wire name + existing route
+    let fixed_api = r#"import axios from "axios";
+
+const API_BASE = process.env.API_BASE_URL ?? "http://localhost:8080";
+
+export interface OrderResponse {
+  id: number;
+  total_amount: number;
+  status: string;
+}
+
+export async function getOrder(id: number): Promise<OrderResponse> {
+  const res = await fetch(`/api/orders/${id}`);
+  return res.json();
+}
+
+export async function deleteOrder(id: number): Promise<void> {
+  await axios.get(`/api/orders/${id}`);
+}
+
+export const base = API_BASE;
+"#;
+    std::fs::write(root.join("frontend/src/api.ts"), fixed_api).unwrap();
+    let out = handle_payload(&hook_payload(&root, "frontend/src/api.ts")).unwrap();
+    assert!(out.is_empty(), "expected silence after api.ts fix, got: {out}");
+
+    // 2. main.rs: MISSING_ENV_KEY for API_KEY
+    let out = handle_payload(&hook_payload(&root, "backend/src/main.rs")).unwrap();
+    assert!(out.contains("MISSING_ENV_KEY"), "hook out: {out}");
+    let main = std::fs::read_to_string(root.join("backend/src/main.rs")).unwrap();
+    std::fs::write(root.join("backend/src/main.rs"), main.replace("API_KEY", "API_BASE_URL")).unwrap();
+    let out = handle_payload(&hook_payload(&root, "backend/src/main.rs")).unwrap();
+    assert!(out.is_empty(), "expected silence after main.rs fix, got: {out}");
+
+    // 3. db.rs: SCHEMA_COLUMN_DRIFT for users.name
+    let out = handle_payload(&hook_payload(&root, "backend/src/db.rs")).unwrap();
+    assert!(out.contains("SCHEMA_COLUMN_DRIFT"), "hook out: {out}");
+    let db = std::fs::read_to_string(root.join("backend/src/db.rs")).unwrap();
+    std::fs::write(root.join("backend/src/db.rs"), db.replace("id, name", "id, email")).unwrap();
+    let out = handle_payload(&hook_payload(&root, "backend/src/db.rs")).unwrap();
+    assert!(out.is_empty(), "expected silence after db.rs fix, got: {out}");
+
+    // whole repo is now error-clean
+    let nodes = indexed(&root);
+    let errors = diff::severity_filter(diff::verify(&nodes), Some("error"));
+    assert!(errors.is_empty(), "expected no errors after fixes: {errors:?}");
+}
+
+#[test]
+fn mcp_stdio_tools_list_and_call() {
+    use std::io::{BufRead, BufReader, Write};
+    let root = temp_fixture("stdio");
+    let bin = env!("CARGO_BIN_EXE_seam-mcp");
+    let mut child = std::process::Command::new(bin)
+        .arg("serve")
+        .current_dir(&root)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-06-18","capabilities":{{}},"clientInfo":{{"name":"test","version":"0"}}}}}}"#).unwrap();
+    writeln!(stdin, r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#).unwrap();
+    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list"}}"#).unwrap();
+    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"verify_seams","arguments":{{"severity":"error"}}}}}}"#).unwrap();
+    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"trace_seam","arguments":{{"query":"/api/orders"}}}}}}"#).unwrap();
+    stdin.flush().unwrap();
+
+    // read responses on a channel so a silent server can't block the test forever
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let mut got_list = false;
+    let mut got_verify = false;
+    let mut got_trace = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline && !(got_list && got_verify && got_trace) {
+        match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+            Ok(line) => {
+                if line.contains(r#""id":2"#) {
+                    for tool in ["verify_seams", "trace_seam", "find_dead_contracts", "seam_map"] {
+                        assert!(line.contains(tool), "tools/list missing {tool}: {line}");
+                    }
+                    got_list = true;
+                }
+                if line.contains(r#""id":3"#) && line.contains("MISSING_ENDPOINT") && line.contains("SCHEMA_COLUMN_DRIFT") {
+                    got_verify = true;
+                }
+                if line.contains(r#""id":4"#) && line.contains("/api/orders") {
+                    got_trace = true;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(got_list, "tools/list response missing");
+    assert!(got_verify, "tools/call verify_seams did not report the seeded errors");
+    assert!(got_trace, "tools/call trace_seam did not return the route");
+}

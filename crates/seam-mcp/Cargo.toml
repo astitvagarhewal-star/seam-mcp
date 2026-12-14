@@ -1,0 +1,22 @@
+[package]
+name = "seam-mcp"
+description = "Single-binary MCP server + Claude Code plugin detecting cross-boundary wire-contract drift"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "seam-mcp"
+path = "src/main.rs"
+
+[dependencies]
+seam-core = { path = "../seam-core" }
+rmcp.workspace = true
+rmcp-macros.workspace = true
+schemars.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+anyhow.workspace = true

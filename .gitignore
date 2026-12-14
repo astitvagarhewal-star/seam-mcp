@@ -1,0 +1,4 @@
+/target
+/.seam
+*.db
+.DS_Store
