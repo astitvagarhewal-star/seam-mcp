@@ -179,3 +179,117 @@ fn sanitize_strips_control_chars_and_bounds_length() {
     let out = sanitize_text(&multi, 64);
     assert!(out.len() <= 64 && out.chars().all(|c| c == 'é'));
 }
+
+#[test]
+fn sql_and_prisma_column_types_normalize_for_drift_checks() {
+    // DDL definitions carry constraints/defaults after the type; only the
+    // leading type token should decide the canonical type.
+    assert_eq!(
+        CanonicalType::from_sql("INTEGER NOT NULL"),
+        CanonicalType::Number
+    );
+    assert_eq!(
+        CanonicalType::from_sql("TEXT NOT NULL"),
+        CanonicalType::String
+    );
+    assert_eq!(
+        CanonicalType::from_sql("TIMESTAMPTZ DEFAULT now()"),
+        CanonicalType::String
+    );
+    assert_eq!(
+        CanonicalType::from_sql("NUMERIC(10,2)"),
+        CanonicalType::Number
+    );
+    assert_eq!(CanonicalType::from_sql("JSONB"), CanonicalType::Object);
+    assert_eq!(CanonicalType::from_sql("TEXT[]"), CanonicalType::Array);
+    assert_eq!(CanonicalType::from_sql("BOOLEAN"), CanonicalType::Boolean);
+    assert_eq!(
+        CanonicalType::from_sql("UNKNOWN_ENUM"),
+        CanonicalType::Unknown
+    );
+
+    // Prisma uses its own spellings for the same wire primitives.
+    assert_eq!(
+        CanonicalType::from_lang("prisma", "String?"),
+        CanonicalType::String
+    );
+    assert_eq!(
+        CanonicalType::from_lang("prisma", "Int"),
+        CanonicalType::Number
+    );
+    assert_eq!(
+        CanonicalType::from_lang("prisma", "DateTime"),
+        CanonicalType::String
+    );
+    assert_eq!(
+        CanonicalType::from_lang("prisma", "Boolean"),
+        CanonicalType::Boolean
+    );
+    assert_eq!(
+        CanonicalType::from_lang("prisma", "Json"),
+        CanonicalType::Object
+    );
+    assert_eq!(
+        CanonicalType::from_lang("prisma", "Bytes"),
+        CanonicalType::String
+    );
+}
+
+#[test]
+fn cross_language_primitive_matrix_agrees() {
+    // A scalar that matches on the wire must normalize to the same variant in
+    // every extractor language; otherwise drift checks emit false positives.
+    let matching: &[(&str, &str, &str, &str, &str, CanonicalType)] = &[
+        (
+            "String",
+            "string",
+            "str",
+            "string",
+            "TEXT",
+            CanonicalType::String,
+        ),
+        (
+            "Option<u64>",
+            "number | null",
+            "Optional[int]",
+            "*int64",
+            "INTEGER",
+            CanonicalType::Number,
+        ),
+        (
+            "bool",
+            "boolean",
+            "bool",
+            "bool",
+            "BOOLEAN",
+            CanonicalType::Boolean,
+        ),
+        (
+            "Vec<String>",
+            "ReadonlyArray<string>",
+            "list[str]",
+            "[]string",
+            "TEXT[]",
+            CanonicalType::Array,
+        ),
+        (
+            "HashMap<String, i32>",
+            "Record<string, number>",
+            "dict[str, int]",
+            "map[string]any",
+            "JSONB",
+            CanonicalType::Object,
+        ),
+    ];
+    for (rust, ts, python, go, sql, expected) in matching {
+        assert_eq!(CanonicalType::from_rust(rust), *expected, "rust {rust}");
+        assert_eq!(CanonicalType::from_ts(ts), *expected, "ts {ts}");
+        assert_eq!(
+            CanonicalType::from_python(python),
+            *expected,
+            "python {python}"
+        );
+        assert_eq!(CanonicalType::from_go(go), *expected, "go {go}");
+        assert_eq!(CanonicalType::from_sql(sql), *expected, "sql {sql}");
+    }
+}

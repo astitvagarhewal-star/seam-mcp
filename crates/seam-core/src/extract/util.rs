@@ -31,9 +31,14 @@ pub fn text_of(node: Node, bytes: &[u8]) -> String {
     node.utf8_text(bytes).unwrap_or("").to_string()
 }
 
-/// 1-based line number of a byte offset.
+/// 1-based line number of a byte offset. Clamps to the nearest char boundary
+/// so a bad offset can never panic on slicing.
 pub fn line_of(text: &str, byte_offset: usize) -> u32 {
-    text[..byte_offset.min(text.len())].matches('\n').count() as u32 + 1
+    let mut end = byte_offset.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].matches('\n').count() as u32 + 1
 }
 
 /// Parse `text` with `language`; `None` (with a warning) if the grammar or

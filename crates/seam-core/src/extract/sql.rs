@@ -10,17 +10,23 @@ use crate::ir::{ContractNode, NodeKind};
 use crate::lazy_re::{group, group_end, group_start, LazyRe};
 
 static RE_CREATE: LazyRe = LazyRe::new(
-    r#"(?is)create\s+table\s+(?:if\s+not\s+exists\s+)?["`]?([a-z_][a-z0-9_]*)["`]?\s*\("#,
+    r#"(?is)create\s+table\s+(?:if\s+not\s+exists\s+)?(?:["`]?[a-z_][a-z0-9_]*["`]?\.)?["`]?([a-z_][a-z0-9_]*)["`]?\s*\("#,
 );
 static RE_ALTER_ADD: LazyRe = LazyRe::new(
-    r#"(?i)alter\s+table\s+["`]?([a-z_][a-z0-9_]*)["`]?\s+add\s+(?:column\s+)?["`]?([a-z_][a-z0-9_]*)["`]?\s*([^;]*)"#,
+    r#"(?i)alter\s+table\s+(?:["`]?[a-z_][a-z0-9_]*["`]?\.)?["`]?([a-z_][a-z0-9_]*)["`]?\s+add\s+(?:column\s+)?(?:if\s+not\s+exists\s+)?["`]?([a-z_][a-z0-9_]*)["`]?\s*([^;\n]*)"#,
 );
 static RE_ALTER_DROP: LazyRe = LazyRe::new(
-    r#"(?i)alter\s+table\s+["`]?([a-z_][a-z0-9_]*)["`]?\s+drop\s+(?:column\s+)?["`]?([a-z_][a-z0-9_]*)"#,
+    r#"(?i)alter\s+table\s+(?:["`]?[a-z_][a-z0-9_]*["`]?\.)?["`]?([a-z_][a-z0-9_]*)["`]?\s+drop\s+(?:column\s+)?(?:if\s+exists\s+)?["`]?([a-z_][a-z0-9_]*)"#,
+);
+static RE_ALTER_RENAME: LazyRe = LazyRe::new(
+    r#"(?i)alter\s+table\s+(?:["`]?[a-z_][a-z0-9_]*["`]?\.)?["`]?([a-z_][a-z0-9_]*)["`]?\s+rename\s+(?:column\s+)?["`]?([a-z_][a-z0-9_]*)["`]?\s+to\s+["`]?([a-z_][a-z0-9_]*)["`]?"#,
 );
 static RE_QUALIFIED: LazyRe = LazyRe::new(r#"\b([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)\b"#);
 static RE_TABLE: LazyRe =
     LazyRe::new(r#"(?i)\b(?:from|join|into|update)\s+["`]?([a-z_][a-z0-9_]*)"#);
+static RE_TABLE_ALIAS: LazyRe = LazyRe::new(
+    r#"(?i)\b(?:from|join)\s+["`]?([a-z_][a-z0-9_]*)["`]?(?:\s+(?:as\s+)?([a-z_][a-z0-9_]*))?"#,
+);
 static RE_SELECT: LazyRe = LazyRe::new(r#"(?is)\bselect\b(.*?)\bfrom\b"#);
 static RE_INSERT_COLS: LazyRe =
     LazyRe::new(r#"(?is)\binsert\s+into\s+["`]?([a-z_][a-z0-9_]*)["`]?\s*\(([^)]*)\)"#);
@@ -29,6 +35,47 @@ static RE_UPDATE_SET: LazyRe =
 static RE_SQL_KEYWORD: LazyRe =
     LazyRe::new(r#"(?i)\b(select|insert|update|delete|create|alter|drop)\b"#);
 static RE_IDENT: LazyRe = LazyRe::new(r#"^[a-z_][a-z0-9_]*$"#);
+
+const CONSTRAINT_KEYWORDS: [&str; 11] = [
+    "primary",
+    "foreign",
+    "unique",
+    "constraint",
+    "check",
+    "key",
+    "index",
+    "exclude",
+    "default",
+    "partition",
+    "fulltext",
+];
+
+const TABLE_ALIAS_STOPWORDS: [&str; 24] = [
+    "where",
+    "on",
+    "join",
+    "left",
+    "right",
+    "inner",
+    "outer",
+    "full",
+    "cross",
+    "order",
+    "group",
+    "having",
+    "limit",
+    "offset",
+    "union",
+    "set",
+    "values",
+    "returning",
+    "using",
+    "as",
+    "and",
+    "or",
+    "lateral",
+    "window",
+];
 
 /// Extractor for `.sql` files.
 pub struct SqlExtractor;
@@ -163,7 +210,10 @@ pub fn extract_ddl(file: &str, text: &str, out: &mut Vec<ContractNode>) {
     }
     for cap in RE_ALTER_ADD.captures_iter(text) {
         let table = group(&cap, 1).to_lowercase();
-        let col = group(&cap, 2).to_lowercase();
+        let col = unquote(group(&cap, 2)).to_lowercase();
+        if CONSTRAINT_KEYWORDS.contains(&col.as_str()) {
+            continue;
+        }
         out.push(ContractNode::new(
             NodeKind::Column,
             "sql",
@@ -176,7 +226,10 @@ pub fn extract_ddl(file: &str, text: &str, out: &mut Vec<ContractNode>) {
     }
     for cap in RE_ALTER_DROP.captures_iter(text) {
         let table = group(&cap, 1).to_lowercase();
-        let col = group(&cap, 2).to_lowercase();
+        let col = unquote(group(&cap, 2)).to_lowercase();
+        if CONSTRAINT_KEYWORDS.contains(&col.as_str()) {
+            continue;
+        }
         out.push(ContractNode::new(
             NodeKind::Column,
             "sql",
@@ -184,6 +237,30 @@ pub fn extract_ddl(file: &str, text: &str, out: &mut Vec<ContractNode>) {
             line_of(text, group_start(&cap, 0)),
             format!("{table}.{col}"),
             "dropped".to_string(),
+            String::new(),
+        ));
+    }
+    for cap in RE_ALTER_RENAME.captures_iter(text) {
+        let table = group(&cap, 1).to_lowercase();
+        let old = unquote(group(&cap, 2)).to_lowercase();
+        let new = unquote(group(&cap, 3)).to_lowercase();
+        let line = line_of(text, group_start(&cap, 0));
+        out.push(ContractNode::new(
+            NodeKind::Column,
+            "sql",
+            file,
+            line,
+            format!("{table}.{old}"),
+            "dropped".to_string(),
+            String::new(),
+        ));
+        out.push(ContractNode::new(
+            NodeKind::Column,
+            "sql",
+            file,
+            line,
+            format!("{table}.{new}"),
+            "present".to_string(),
             String::new(),
         ));
     }
@@ -202,17 +279,35 @@ pub fn refs_in_query(sql: &str) -> Vec<(String, String)> {
         }
     };
 
-    // qualified refs: t.col
-    for cap in RE_QUALIFIED.captures_iter(sql) {
-        push(group(&cap, 1).to_string(), group(&cap, 2).to_string());
-    }
-
     // tables mentioned
     let tables: Vec<String> = RE_TABLE
         .captures_iter(sql)
         .into_iter()
         .map(|c| group(&c, 1).to_lowercase())
         .collect();
+
+    // alias -> table map so `SELECT u.id FROM users u` resolves to users.id
+    let mut aliases: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for cap in RE_TABLE_ALIAS.captures_iter(sql) {
+        let real = group(&cap, 1).to_lowercase();
+        let alias = group(&cap, 2).to_lowercase();
+        if !alias.is_empty() && alias != real && !TABLE_ALIAS_STOPWORDS.contains(&alias.as_str()) {
+            aliases.insert(alias, real);
+        }
+    }
+
+    // qualified refs: t.col (resolve SQL aliases back to the real table)
+    for cap in RE_QUALIFIED.captures_iter(sql) {
+        let prefix = group(&cap, 1).to_lowercase();
+        let table = if tables.contains(&prefix) {
+            prefix
+        } else if let Some(real) = aliases.get(&prefix) {
+            real.clone()
+        } else {
+            prefix
+        };
+        push(table, group(&cap, 2).to_string());
+    }
 
     // SELECT list bare columns (only safe when a single table is referenced)
     if let Some(cap) = RE_SELECT.captures(sql) {

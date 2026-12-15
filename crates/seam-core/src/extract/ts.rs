@@ -2,14 +2,17 @@
 //! (JSON field consumers), `process.env.*` reads, and inline SQL strings.
 
 use crate::extract::sql;
-use crate::extract::util::{run_query, text_of};
+use crate::extract::util::{line_of, run_query, text_of};
 use crate::extract::ContractExtractor;
 use crate::index::Lang;
 use crate::ir::{normalize_route_path, ContractNode, NodeKind};
-use crate::lazy_re::LazyRe;
+use crate::lazy_re::{group, LazyRe};
 use tree_sitter::Node;
 
 static RE_TEMPLATE_SUB: LazyRe = LazyRe::new(r"\$\{[^}]*\}");
+static RE_NEXT_HANDLER: LazyRe = LazyRe::new(
+    r"(?m)^\s*export\s+(?:async\s+)?(?:function|const|let)\s+(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\b",
+);
 
 /// Extractor for `.ts/.tsx/.mts/.cts` (Lang::Ts) and `.js/.jsx/.mjs/.cjs` (Lang::Js).
 pub struct TsExtractor(pub Lang);
@@ -132,6 +135,60 @@ pub fn extract(file: &str, text: &str, lang: Lang, out: &mut Vec<ContractNode>) 
             }
         },
     );
+    extract_next_routes(file, text, lang_str, out);
+}
+
+/// Next.js App Router route handlers: `app/api/orders/[id]/route.ts` exporting
+/// `GET`/`POST`/... functions become Route producers.
+fn extract_next_routes(file: &str, text: &str, lang: &str, out: &mut Vec<ContractNode>) {
+    let p = file.replace('\\', "/");
+    let lower = p.to_lowercase();
+    let suffix = [
+        "/route.ts",
+        "/route.tsx",
+        "/route.js",
+        "/route.jsx",
+        "/route.mts",
+        "/route.mjs",
+    ]
+    .iter()
+    .find(|s| lower.ends_with(*s))
+    .copied();
+    let Some(suffix) = suffix else { return };
+    let dir_part = &p[..p.len() - suffix.len()];
+    let rel = if let Some(idx) = dir_part.find("/app/") {
+        &dir_part[idx + 5..]
+    } else if let Some(rest) = dir_part.strip_prefix("app/") {
+        rest
+    } else if let Some(rest) = dir_part.strip_prefix("src/app/") {
+        rest
+    } else if dir_part == "app" || dir_part == "src/app" {
+        ""
+    } else {
+        return;
+    };
+    let route = format!(
+        "/{}",
+        rel.split('/')
+            .filter(|seg| !seg.is_empty())
+            .filter(|seg| !(seg.starts_with('(') && seg.ends_with(')')) && !seg.starts_with('@'))
+            .collect::<Vec<_>>()
+            .join("/")
+    );
+    let segs = normalize_route_path(&route);
+    let segs_joined = segs.join("/");
+    for cap in RE_NEXT_HANDLER.captures_iter(text) {
+        let method = group(&cap, 1).to_uppercase();
+        out.push(ContractNode::new(
+            NodeKind::Route,
+            lang,
+            file,
+            line_of(text, cap.get(0).map(|m| m.start()).unwrap_or(0)),
+            format!("{method} /{segs_joined}"),
+            method.to_lowercase(),
+            route.clone(),
+        ));
+    }
 }
 
 /// Recursively collect string/template literals under `node`.
@@ -459,30 +516,50 @@ fn handle_object_type(
         shape.to_string(),
         String::new(),
     ));
-    let mut cursor = body.walk();
-    for child in body.children(&mut cursor) {
-        if child.kind() == "property_signature" {
-            let fname = child
-                .child_by_field_name("name")
-                .map(|n| text_of(n, bytes))
-                .unwrap_or_default();
-            let fty = child
-                .child_by_field_name("type")
-                .map(|n| text_of(n, bytes))
-                .unwrap_or_default();
-            let fty = fty.trim_start_matches(':').trim().to_string();
-            if fname.is_empty() {
-                continue;
+    let mut fields = Vec::new();
+    collect_ts_properties(body, bytes, &mut fields);
+    for (node, fname, fty) in fields {
+        if fname.is_empty() {
+            continue;
+        }
+        out.push(ContractNode::new(
+            NodeKind::JsonField,
+            lang,
+            file,
+            node.start_position().row as u32 + 1,
+            format!("{name}.{fname}"),
+            name.clone(),
+            fty,
+        ));
+    }
+}
+
+/// Collect `property_signature` members from an object type, descending through
+/// transparent wrappers (`Readonly<...>`, intersections, unions, parenthesized
+/// object types) without descending into a property's own nested type.
+fn collect_ts_properties<'a>(
+    node: Node<'a>,
+    bytes: &[u8],
+    acc: &mut Vec<(Node<'a>, String, String)>,
+) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "property_signature" => {
+                let fname = child
+                    .child_by_field_name("name")
+                    .map(|n| text_of(n, bytes))
+                    .unwrap_or_default();
+                let fty = child
+                    .child_by_field_name("type")
+                    .map(|n| text_of(n, bytes))
+                    .unwrap_or_default();
+                let fty = fty.trim_start_matches(':').trim().to_string();
+                acc.push((child, fname, fty));
             }
-            out.push(ContractNode::new(
-                NodeKind::JsonField,
-                lang,
-                file,
-                child.start_position().row as u32 + 1,
-                format!("{name}.{fname}"),
-                name.clone(),
-                fty,
-            ));
+            "object_type" | "generic_type" | "type_arguments" | "intersection_type"
+            | "union_type" | "parenthesized_type" => collect_ts_properties(child, bytes, acc),
+            _ => {}
         }
     }
 }

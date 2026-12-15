@@ -1,0 +1,20 @@
+{
+  "name": "seam-mcp-brag",
+  "version": "0.1.0",
+  "private": true,
+  "description": "14-second launch video composition for seam-mcp (code only; render separately)",
+  "scripts": {
+    "studio": "remotion studio src/index.ts",
+    "render": "remotion render src/index.ts SeamLaunch out/seam-launch.mp4"
+  },
+  "dependencies": {
+    "@remotion/cli": "^4.0.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "remotion": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.12",
+    "typescript": "^5.6.3"
+  }
+}

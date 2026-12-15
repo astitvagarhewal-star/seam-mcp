@@ -25,7 +25,7 @@ pub fn run_verify(args: VerifyArgs) -> anyhow::Result<()> {
     let root = canonical_root(&args.root);
     if let Some(paths) = &args.paths {
         for p in paths {
-            if p.split('/').any(|seg| seg == "..") {
+            if p.split(['/', '\\']).any(|seg| seg == "..") {
                 anyhow::bail!("path `{p}` must stay inside the workspace root");
             }
         }

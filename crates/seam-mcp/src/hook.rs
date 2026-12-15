@@ -27,7 +27,13 @@ pub fn run_hook_post_edit() -> anyhow::Result<()> {
         )
         .try_init();
     let mut buf = String::new();
-    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+    // Hook payloads are tiny JSON objects; cap stdin so a malformed stream
+    // cannot make the per-edit hook allocate unbounded memory.
+    const MAX_HOOK_PAYLOAD_BYTES: u64 = 1024 * 1024;
+    std::io::Read::read_to_string(
+        &mut std::io::Read::take(std::io::stdin(), MAX_HOOK_PAYLOAD_BYTES),
+        &mut buf,
+    )?;
     match handle_payload(&buf) {
         Ok(out) => {
             if !out.is_empty() {

@@ -270,17 +270,28 @@ impl Store {
             "SELECT id, kind, lang, file, line, name, shape, detail FROM nodes ORDER BY file, line",
         )?;
         let rows = stmt.query_map([], |r| {
-            Ok(ContractNode {
+            let kind_raw: String = r.get(1)?;
+            let Some(kind) = NodeKind::parse(&kind_raw) else {
+                // skip unknown/corrupt kinds rather than misclassifying them as routes
+                return Ok(None);
+            };
+            Ok(Some(ContractNode {
                 id: r.get(0)?,
-                kind: NodeKind::parse(&r.get::<_, String>(1)?).unwrap_or(NodeKind::Route),
+                kind,
                 lang: r.get(2)?,
                 file: r.get(3)?,
                 line: r.get::<_, i64>(4)? as u32,
                 name: r.get(5)?,
                 shape: r.get(6)?,
                 detail: r.get(7)?,
-            })
+            }))
         })?;
-        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        let mut out = Vec::new();
+        for row in rows {
+            if let Some(node) = row? {
+                out.push(node);
+            }
+        }
+        Ok(out)
     }
 }

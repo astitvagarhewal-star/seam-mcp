@@ -6,16 +6,21 @@ use crate::extract::sql;
 use crate::extract::util::{line_of, run_query, text_of};
 use crate::extract::ContractExtractor;
 use crate::index::Lang;
-use crate::ir::{normalize_route_path, ContractNode, NodeKind};
+use crate::ir::{apply_rename_all, normalize_route_path, ContractNode, NodeKind};
 use crate::lazy_re::{group, group_start, LazyRe};
 
 static RE_CLASS: LazyRe =
     LazyRe::new(r#"(?s)class\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*:\s*\n((?:[ \t]+[^\n]*\n?)+)"#);
-static RE_FIELD: LazyRe = LazyRe::new(r#"(?m)^\s*([a-z_]\w*)\s*:\s*([A-Za-z_][\w\[\], .|]*)"#);
+static RE_FIELD: LazyRe = LazyRe::new(r#"(?m)^\s*([a-z_]\w*)\s*:\s*([A-Za-z_][^\n#]*)"#);
 static RE_ENV_SUB: LazyRe = LazyRe::new(r#"os\.environ\[\s*["']([A-Za-z_]\w*)["']\s*\]"#);
 static RE_ENV_GET: LazyRe = LazyRe::new(r#"os\.environ\.get\(\s*["']([A-Za-z_]\w*)["']"#);
 static RE_GETENV: LazyRe = LazyRe::new(r#"os\.getenv\(\s*["']([A-Za-z_]\w*)["']"#);
-static RE_ROUTE_METHODS: LazyRe = LazyRe::new(r#"methods\s*=\s*\[\s*["'](\w+)"#);
+static RE_ROUTE_METHODS: LazyRe = LazyRe::new(r#"(?is)methods\s*=\s*[\[\(]([^\]\)]*)[\]\)]"#);
+static RE_QUOTED_WORD: LazyRe = LazyRe::new(r#"["'](\w+)["']"#);
+static RE_SERIALIZATION_ALIAS: LazyRe =
+    LazyRe::new(r#"(?:serialization_)?alias\s*=\s*["']([^"']+)["']"#);
+static RE_ALIAS_GENERATOR: LazyRe =
+    LazyRe::new(r#"alias_generator\s*=\s*(?:pydantic\.)?(to_[a-z]+)"#);
 
 const HTTP_METHODS: [&str; 8] = [
     "get", "post", "put", "delete", "patch", "head", "options", "trace",
@@ -51,6 +56,21 @@ fn strip_py_string(s: &str) -> String {
     } else {
         q.trim_matches('"').trim_matches('\'').to_string()
     }
+}
+
+/// Split a Python field annotation line into `(annotation, default)` at the
+/// first top-level `=` (ignoring `=` inside `Field(...)` brackets).
+fn split_field_default(rest: &str) -> (&str, &str) {
+    let mut depth = 0i32;
+    for (i, c) in rest.char_indices() {
+        match c {
+            '[' | '(' | '{' => depth += 1,
+            ']' | ')' | '}' => depth -= 1,
+            '=' if depth <= 0 => return (&rest[..i], &rest[i + 1..]),
+            _ => {}
+        }
+    }
+    (rest, "")
 }
 
 pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
@@ -97,26 +117,39 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
             else {
                 continue;
             };
-            let method = if HTTP_METHODS.contains(&attr.as_str()) {
-                attr.clone()
+            let methods: Vec<String> = if HTTP_METHODS.contains(&attr.as_str()) {
+                vec![attr.clone()]
             } else if attr == "route" {
-                RE_ROUTE_METHODS
+                let listed: Vec<String> = RE_ROUTE_METHODS
                     .captures(&args_text)
-                    .map(|c| group(&c, 1).to_lowercase())
-                    .unwrap_or_else(|| "get".to_string())
+                    .map(|c| {
+                        RE_QUOTED_WORD
+                            .captures_iter(group(&c, 1))
+                            .into_iter()
+                            .map(|w| group(&w, 1).to_lowercase())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if listed.is_empty() {
+                    vec!["get".to_string()]
+                } else {
+                    listed
+                }
             } else {
                 continue;
             };
             let segs = normalize_route_path(&path);
-            out.push(ContractNode::new(
-                NodeKind::Route,
-                "python",
-                file,
-                child.start_position().row as u32 + 1,
-                format!("{} /{}", method.to_uppercase(), segs.join("/")),
-                method,
-                path,
-            ));
+            for method in methods {
+                out.push(ContractNode::new(
+                    NodeKind::Route,
+                    "python",
+                    file,
+                    child.start_position().row as u32 + 1,
+                    format!("{} /{}", method.to_uppercase(), segs.join("/")),
+                    method,
+                    path.clone(),
+                ));
+            }
         }
     });
 
@@ -137,14 +170,31 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
         }
     });
 
-    // Pydantic models: class Order(BaseModel): ... field: Type lines
+    // Pydantic models / TypedDicts: class Order(BaseModel): ... field: Type lines
     for cap in RE_CLASS.captures_iter(text) {
-        if !group(&cap, 2).contains("BaseModel") {
+        let bases = group(&cap, 2);
+        if !(bases.contains("BaseModel")
+            || bases.contains("TypedDict")
+            || bases.contains("SQLModel"))
+        {
             continue;
         }
         let cname = group(&cap, 1);
         let body = group(&cap, 3);
         let line = line_of(text, group_start(&cap, 0));
+        let rename_all = RE_ALIAS_GENERATOR
+            .captures(body)
+            .map(|c| match group(&c, 1) {
+                "to_camel" => "camelCase",
+                "to_pascal" => "PascalCase",
+                "to_snake" => "snake_case",
+                "to_kebab" => "kebab-case",
+                "to_lower" => "lowercase",
+                "to_upper" => "UPPERCASE",
+                _ => "",
+            })
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         out.push(ContractNode::new(
             NodeKind::JsonField,
             "python",
@@ -155,14 +205,26 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
             String::new(),
         ));
         for f in RE_FIELD.captures_iter(body) {
+            let field_name = group(&f, 1);
+            let rest = group(&f, 2).trim();
+            let (annotation, _default) = split_field_default(rest);
+            let ty = annotation.trim().to_string();
+            let alias = RE_SERIALIZATION_ALIAS
+                .captures_iter(rest)
+                .last()
+                .map(|c| group(c, 1).to_string());
+            let wire = alias.unwrap_or_else(|| match &rename_all {
+                Some(style) => apply_rename_all(field_name, style),
+                None => field_name.to_string(),
+            });
             out.push(ContractNode::new(
                 NodeKind::JsonField,
                 "python",
                 file,
                 line_of(text, group_start(&cap, 3) + group_start(&f, 0)),
-                format!("{cname}.{}", group(&f, 1)),
+                format!("{cname}.{wire}"),
                 cname.to_string(),
-                group(&f, 2).trim().to_string(),
+                ty,
             ));
         }
     }
