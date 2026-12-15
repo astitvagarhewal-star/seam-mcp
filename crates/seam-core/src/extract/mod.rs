@@ -1,4 +1,9 @@
 //! Per-language extractors: turn file text into normalized `ContractNode`s.
+//!
+//! Every language implements the unified [`ContractExtractor`] trait and is
+//! registered in the single dispatch table [`extractor_for`], so extraction
+//! follows one consistent interface. Adding a language = one impl + one match
+//! arm + tests in `crates/seam-core/tests/extractors.rs`.
 
 pub mod env;
 pub mod go;
@@ -7,25 +12,51 @@ pub mod python;
 pub mod rust;
 pub mod sql;
 pub mod ts;
+pub(crate) mod util;
 
 use crate::index::{lang_for, Lang};
 use crate::ir::ContractNode;
 use std::path::Path;
 
+/// Unified extraction interface implemented by all language extractors.
+pub trait ContractExtractor {
+    /// Which language this extractor handles.
+    fn lang(&self) -> Lang;
+    /// Append every contract node found in `text` of repo-relative `file` to `out`.
+    fn extract(&self, file: &str, text: &str, out: &mut Vec<ContractNode>);
+}
+
+/// Single dispatch table: language → extractor.
+pub fn extractor_for(lang: Lang) -> Option<&'static dyn ContractExtractor> {
+    static TS: ts::TsExtractor = ts::TsExtractor(Lang::Ts);
+    static JS: ts::TsExtractor = ts::TsExtractor(Lang::Js);
+    static RUST: rust::RustExtractor = rust::RustExtractor;
+    static SQL: sql::SqlExtractor = sql::SqlExtractor;
+    static ENV: env::EnvExtractor = env::EnvExtractor(Lang::Env);
+    static YAML: env::EnvExtractor = env::EnvExtractor(Lang::Yaml);
+    static PYTHON: python::PythonExtractor = python::PythonExtractor;
+    static GO: go::GoExtractor = go::GoExtractor;
+    static PRISMA: prisma::PrismaExtractor = prisma::PrismaExtractor;
+    match lang {
+        Lang::Ts => Some(&TS),
+        Lang::Js => Some(&JS),
+        Lang::Rust => Some(&RUST),
+        Lang::Sql => Some(&SQL),
+        Lang::Env => Some(&ENV),
+        Lang::Yaml => Some(&YAML),
+        Lang::Python => Some(&PYTHON),
+        Lang::Go => Some(&GO),
+        Lang::Prisma => Some(&PRISMA),
+    }
+}
+
 /// Extract all contract nodes from one file's text. `rel` is the repo-relative path.
 pub fn extract_file(rel: &str, text: &str) -> Vec<ContractNode> {
     let mut out = Vec::new();
-    match lang_for(Path::new(rel)) {
-        Some(Lang::Rust) => rust::extract(rel, text, &mut out),
-        Some(Lang::Ts) => ts::extract(rel, text, Lang::Ts, &mut out),
-        Some(Lang::Js) => ts::extract(rel, text, Lang::Js, &mut out),
-        Some(Lang::Sql) => sql::extract_sql_file(rel, text, &mut out),
-        Some(Lang::Env) => env::extract_env_file(rel, text, &mut out),
-        Some(Lang::Yaml) => env::extract_yaml_file(rel, text, &mut out),
-        Some(Lang::Python) => python::extract(rel, text, &mut out),
-        Some(Lang::Go) => go::extract(rel, text, &mut out),
-        Some(Lang::Prisma) => prisma::extract(rel, text, &mut out),
-        None => {}
+    if let Some(lang) = lang_for(Path::new(rel)) {
+        if let Some(ex) = extractor_for(lang) {
+            ex.extract(rel, text, &mut out);
+        }
     }
     out
 }

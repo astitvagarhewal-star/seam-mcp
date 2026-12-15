@@ -3,35 +3,45 @@
 //! Uses lightweight regex parsing (DDL + query refs) instead of a full grammar —
 //! dependable for migrations and inline query strings, and cheap to run per edit.
 
+use crate::extract::util::line_of;
+use crate::extract::ContractExtractor;
+use crate::index::Lang;
 use crate::ir::{ContractNode, NodeKind};
-use regex::Regex;
-use std::sync::LazyLock;
+use crate::lazy_re::{group, group_end, group_start, LazyRe};
 
-static RE_CREATE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?is)create\s+table\s+(?:if\s+not\s+exists\s+)?["`]?([a-z_][a-z0-9_]*)["`]?\s*\("#).unwrap()
-});
-static RE_ALTER_ADD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)alter\s+table\s+["`]?([a-z_][a-z0-9_]*)["`]?\s+add\s+(?:column\s+)?["`]?([a-z_][a-z0-9_]*)["`]?\s*([^;]*)"#).unwrap()
-});
-static RE_ALTER_DROP: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)alter\s+table\s+["`]?([a-z_][a-z0-9_]*)["`]?\s+drop\s+(?:column\s+)?["`]?([a-z_][a-z0-9_]*)"#).unwrap()
-});
-static RE_QUALIFIED: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"\b([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)\b"#).unwrap());
-static RE_TABLE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\b(?:from|join|into|update)\s+["`]?([a-z_][a-z0-9_]*)"#).unwrap()
-});
-static RE_SELECT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?is)\bselect\b(.*?)\bfrom\b"#).unwrap());
-static RE_INSERT_COLS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?is)\binsert\s+into\s+["`]?([a-z_][a-z0-9_]*)["`]?\s*\(([^)]*)\)"#).unwrap()
-});
-static RE_UPDATE_SET: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?is)\bupdate\s+["`]?([a-z_][a-z0-9_]*)["`]?\s+set\s+(.*?)(?:\bwhere\b|;|$)"#).unwrap()
-});
-static RE_SQL_KEYWORD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)\b(select|insert|update|delete|create|alter|drop)\b"#).unwrap());
-static RE_IDENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^[a-z_][a-z0-9_]*$"#).unwrap());
+static RE_CREATE: LazyRe = LazyRe::new(
+    r#"(?is)create\s+table\s+(?:if\s+not\s+exists\s+)?["`]?([a-z_][a-z0-9_]*)["`]?\s*\("#,
+);
+static RE_ALTER_ADD: LazyRe = LazyRe::new(
+    r#"(?i)alter\s+table\s+["`]?([a-z_][a-z0-9_]*)["`]?\s+add\s+(?:column\s+)?["`]?([a-z_][a-z0-9_]*)["`]?\s*([^;]*)"#,
+);
+static RE_ALTER_DROP: LazyRe = LazyRe::new(
+    r#"(?i)alter\s+table\s+["`]?([a-z_][a-z0-9_]*)["`]?\s+drop\s+(?:column\s+)?["`]?([a-z_][a-z0-9_]*)"#,
+);
+static RE_QUALIFIED: LazyRe = LazyRe::new(r#"\b([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)\b"#);
+static RE_TABLE: LazyRe =
+    LazyRe::new(r#"(?i)\b(?:from|join|into|update)\s+["`]?([a-z_][a-z0-9_]*)"#);
+static RE_SELECT: LazyRe = LazyRe::new(r#"(?is)\bselect\b(.*?)\bfrom\b"#);
+static RE_INSERT_COLS: LazyRe =
+    LazyRe::new(r#"(?is)\binsert\s+into\s+["`]?([a-z_][a-z0-9_]*)["`]?\s*\(([^)]*)\)"#);
+static RE_UPDATE_SET: LazyRe =
+    LazyRe::new(r#"(?is)\bupdate\s+["`]?([a-z_][a-z0-9_]*)["`]?\s+set\s+(.*?)(?:\bwhere\b|;|$)"#);
+static RE_SQL_KEYWORD: LazyRe =
+    LazyRe::new(r#"(?i)\b(select|insert|update|delete|create|alter|drop)\b"#);
+static RE_IDENT: LazyRe = LazyRe::new(r#"^[a-z_][a-z0-9_]*$"#);
+
+/// Extractor for `.sql` files.
+pub struct SqlExtractor;
+
+impl ContractExtractor for SqlExtractor {
+    fn lang(&self) -> Lang {
+        Lang::Sql
+    }
+
+    fn extract(&self, file: &str, text: &str, out: &mut Vec<ContractNode>) {
+        extract_sql_file(file, text, out)
+    }
+}
 
 pub fn looks_like_sql(s: &str) -> bool {
     RE_SQL_KEYWORD.is_match(s)
@@ -65,10 +75,6 @@ pub fn strip_sql_comments(s: &str) -> String {
     out
 }
 
-fn line_of(text: &str, byte_offset: usize) -> u32 {
-    text[..byte_offset.min(text.len())].matches('\n').count() as u32 + 1
-}
-
 /// Split a comma list at paren depth 0.
 fn split_top_level(s: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -94,7 +100,9 @@ fn split_top_level(s: &str) -> Vec<String> {
 }
 
 fn unquote(s: &str) -> String {
-    s.trim().trim_matches(|c| c == '"' || c == '\'' || c == '`' || c == '[' || c == ']').to_string()
+    s.trim()
+        .trim_matches(|c| c == '"' || c == '\'' || c == '`' || c == '[' || c == ']')
+        .to_string()
 }
 
 /// Parse CREATE TABLE / ALTER TABLE statements in `text` into Column nodes.
@@ -102,9 +110,9 @@ pub fn extract_ddl(file: &str, text: &str, out: &mut Vec<ContractNode>) {
     let text = strip_sql_comments(text);
     let text = text.as_str();
     for cap in RE_CREATE.captures_iter(text) {
-        let table = cap[1].to_lowercase();
-        let open = cap.get(0).unwrap().end() - 1; // position of '('
-        // find matching close paren
+        let table = group(&cap, 1).to_lowercase();
+        let open = group_end(&cap, 0).saturating_sub(1); // position of '('
+                                                         // find matching close paren
         let bytes = text.as_bytes();
         let mut depth = 0i32;
         let mut close = text.len();
@@ -122,14 +130,21 @@ pub fn extract_ddl(file: &str, text: &str, out: &mut Vec<ContractNode>) {
             }
         }
         let body = &text[open + 1..close];
-        let line = line_of(text, cap.get(0).unwrap().start());
+        let line = line_of(text, group_start(&cap, 0));
         for coldef in split_top_level(body) {
             let mut it = coldef.split_whitespace();
             let Some(first) = it.next() else { continue };
             let first_u = first.to_uppercase();
             if matches!(
                 first_u.as_str(),
-                "PRIMARY" | "FOREIGN" | "UNIQUE" | "CONSTRAINT" | "CHECK" | "KEY" | "INDEX" | "EXCLUDE"
+                "PRIMARY"
+                    | "FOREIGN"
+                    | "UNIQUE"
+                    | "CONSTRAINT"
+                    | "CHECK"
+                    | "KEY"
+                    | "INDEX"
+                    | "EXCLUDE"
             ) {
                 continue;
             }
@@ -147,26 +162,26 @@ pub fn extract_ddl(file: &str, text: &str, out: &mut Vec<ContractNode>) {
         }
     }
     for cap in RE_ALTER_ADD.captures_iter(text) {
-        let table = cap[1].to_lowercase();
-        let col = cap[2].to_lowercase();
+        let table = group(&cap, 1).to_lowercase();
+        let col = group(&cap, 2).to_lowercase();
         out.push(ContractNode::new(
             NodeKind::Column,
             "sql",
             file,
-            line_of(text, cap.get(0).unwrap().start()),
+            line_of(text, group_start(&cap, 0)),
             format!("{table}.{col}"),
             "present".to_string(),
-            cap[3].trim().to_string(),
+            group(&cap, 3).trim().to_string(),
         ));
     }
     for cap in RE_ALTER_DROP.captures_iter(text) {
-        let table = cap[1].to_lowercase();
-        let col = cap[2].to_lowercase();
+        let table = group(&cap, 1).to_lowercase();
+        let col = group(&cap, 2).to_lowercase();
         out.push(ContractNode::new(
             NodeKind::Column,
             "sql",
             file,
-            line_of(text, cap.get(0).unwrap().start()),
+            line_of(text, group_start(&cap, 0)),
             format!("{table}.{col}"),
             "dropped".to_string(),
             String::new(),
@@ -189,23 +204,26 @@ pub fn refs_in_query(sql: &str) -> Vec<(String, String)> {
 
     // qualified refs: t.col
     for cap in RE_QUALIFIED.captures_iter(sql) {
-        push(cap[1].to_string(), cap[2].to_string());
+        push(group(&cap, 1).to_string(), group(&cap, 2).to_string());
     }
 
     // tables mentioned
     let tables: Vec<String> = RE_TABLE
         .captures_iter(sql)
-        .map(|c| c[1].to_lowercase())
+        .into_iter()
+        .map(|c| group(&c, 1).to_lowercase())
         .collect();
 
     // SELECT list bare columns (only safe when a single table is referenced)
     if let Some(cap) = RE_SELECT.captures(sql) {
         if tables.len() == 1 {
-            for item in split_top_level(&cap[1]) {
+            for item in split_top_level(group(&cap, 1)) {
                 let item = item.split_whitespace().next().unwrap_or("");
                 let item = unquote(item);
                 if item != "*" && RE_IDENT.is_match(&item) {
-                    push(tables[0].clone(), item);
+                    if let Some(t0) = tables.first() {
+                        push(t0.clone(), item);
+                    }
                 }
             }
         }
@@ -213,8 +231,8 @@ pub fn refs_in_query(sql: &str) -> Vec<(String, String)> {
 
     // INSERT INTO t (a, b, ...)
     for cap in RE_INSERT_COLS.captures_iter(sql) {
-        let t = cap[1].to_lowercase();
-        for col in split_top_level(&cap[2]) {
+        let t = group(&cap, 1).to_lowercase();
+        for col in split_top_level(group(&cap, 2)) {
             let col = unquote(col.split_whitespace().next().unwrap_or(""));
             if RE_IDENT.is_match(&col) {
                 push(t.clone(), col);
@@ -224,8 +242,8 @@ pub fn refs_in_query(sql: &str) -> Vec<(String, String)> {
 
     // UPDATE t SET a = ..., b = ...
     for cap in RE_UPDATE_SET.captures_iter(sql) {
-        let t = cap[1].to_lowercase();
-        for assign in split_top_level(&cap[2]) {
+        let t = group(&cap, 1).to_lowercase();
+        for assign in split_top_level(group(&cap, 2)) {
             let col = assign.split('=').next().unwrap_or("");
             let col = unquote(col.split_whitespace().last().unwrap_or(""));
             if RE_IDENT.is_match(&col) {
@@ -238,7 +256,14 @@ pub fn refs_in_query(sql: &str) -> Vec<(String, String)> {
 }
 
 /// Emit SqlRef consumer nodes for a SQL-looking string literal in code.
-pub fn push_sql_string_refs(file: &str, lang: &str, _text: &str, line: u32, sql: &str, out: &mut Vec<ContractNode>) {
+pub fn push_sql_string_refs(
+    file: &str,
+    lang: &str,
+    _text: &str,
+    line: u32,
+    sql: &str,
+    out: &mut Vec<ContractNode>,
+) {
     for (t, c) in refs_in_query(sql) {
         out.push(ContractNode::new(
             NodeKind::SqlRef,

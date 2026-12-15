@@ -4,6 +4,39 @@ All notable changes to seam-mcp are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- **Production hardening pass** across the workspace:
+  - `SeamError` (thiserror) in seam-core replaces `anyhow` + all `unwrap()`/`expect()`/`panic!`
+    in library and server paths; MCP tools map it into structured error responses with a
+    machine-readable `seam_error` kind.
+  - Unified `ContractExtractor` trait for all languages; `CanonicalType` normalizes primitives,
+    arrays, maps, and nullability (`Option<T>`, `T | null`, `T | undefined`, SQL `NULL`, Go `*T`)
+    so the diff engine compares canonical types with deterministic ordering.
+  - SQLite: WAL + `synchronous=NORMAL` + `busy_timeout=5000` on every connection (journal-mode
+    switch is race-tolerant); all tree-sitter parsing and rusqlite work in the MCP server runs in
+    `spawn_blocking` bounded by a semaphore sized to `available_parallelism()`; per-file
+    `(mtime, size, blake3 hash)` fast path so the hook re-indexes only modified files.
+  - Security: all incoming paths canonicalized and sandboxed to the workspace root; gitignore-aware
+    walker that never follows symlinks; `.env` extraction keeps only the key (values never reach
+    SQLite or tool output — test-pinned); files > 1MB skipped before parsing; MCP payload strings
+    stripped of control chars and length-bounded.
+  - Observability: `tracing-subscriber` in both crates, logging strictly to stderr (stdout stays
+    pure JSON-RPC); `seam-mcp` binary invoked directly in `.mcp.json` / `hooks/hooks.json`
+    (no wrapper coupling); `scripts/run-seam.sh` is now an optional convenience launcher.
+- `PLAN.md` moved to `docs/ARCHITECTURE.md`; added `LICENSE` (MIT), `CONTRIBUTING.md`,
+  `SECURITY.md`, CI (fmt/clippy/test on ubuntu + macos) and release workflows (linux-x64,
+  macos-arm64, windows-x64 binaries on `v*` tags).
+
+### Added
+
+- Tests: `.env` values never persisted/leaked (raw db byte scan), path-escape rejection,
+  >1MB skip, concurrent hook+verify without lock errors (`crates/seam-mcp/tests/hardening.rs`);
+  `CanonicalType` normalization + extractor registry coverage
+  (`crates/seam-core/tests/canonical_type.rs`).
+
 ## [0.1.0] — 2026-12-15
 
 First public release. seam-mcp is a Claude Code plugin (MCP stdio server + PostToolUse hook +

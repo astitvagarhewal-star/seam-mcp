@@ -53,9 +53,17 @@ fn bin() -> &'static str {
 /// Run `seam-mcp verify --root <dir>`, return wall time (spawn -> exit).
 fn timed_verify(root: &Path) -> Duration {
     let t = Instant::now();
-    let out = Command::new(bin()).args(["verify", "--root"]).arg(root).output().unwrap();
+    let out = Command::new(bin())
+        .args(["verify", "--root"])
+        .arg(root)
+        .output()
+        .unwrap();
     let dt = t.elapsed();
-    assert!(out.status.success(), "verify failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "verify failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     dt
 }
 
@@ -75,14 +83,20 @@ fn perf_gate() {
     let warm = min_of((0..7).map(|_| timed_verify(&root)));
     eprintln!("perf: warm verify, min of 7 = {warm:?}");
     if GATE {
-        assert!(warm < Duration::from_millis(30), "warm verify {warm:?} >= 30ms");
+        assert!(
+            warm < Duration::from_millis(30),
+            "warm verify {warm:?} >= 30ms"
+        );
     }
 
     // cold process start against warm index: fresh process, spawn -> exit < 15ms
     let cold_start = min_of((0..7).map(|_| timed_verify(&root)));
     eprintln!("perf: cold process start (warm db), min of 7 = {cold_start:?}");
     if GATE {
-        assert!(cold_start < Duration::from_millis(15), "cold start {cold_start:?} >= 15ms");
+        assert!(
+            cold_start < Duration::from_millis(15),
+            "cold start {cold_start:?} >= 15ms"
+        );
     }
 
     // hook-post-edit incl. process start < 15ms
@@ -103,16 +117,28 @@ fn perf_gate() {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        child.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
         let out = child.wait_with_output().unwrap();
         let dt = t.elapsed();
-        assert!(out.status.success(), "hook failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "hook failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         hook_samples.push(dt);
     }
     let hook = min_of(hook_samples.into_iter());
     eprintln!("perf: hook-post-edit (incl. process start), min of 3 = {hook:?}");
     if GATE {
-        assert!(hook < Duration::from_millis(15), "hook-post-edit {hook:?} >= 15ms");
+        assert!(
+            hook < Duration::from_millis(15),
+            "hook-post-edit {hook:?} >= 15ms"
+        );
     }
 
     // peak RSS < 25MB (Linux: poll VmHWM high-water mark until exit)
@@ -137,7 +163,10 @@ fn perf_gate() {
                 }
             }
         }
-        eprintln!("perf: peak RSS = {peak_kb} kB ({:.1} MB)", peak_kb as f64 / 1024.0);
+        eprintln!(
+            "perf: peak RSS = {peak_kb} kB ({:.1} MB)",
+            peak_kb as f64 / 1024.0
+        );
         if GATE {
             assert!(peak_kb < 25 * 1024, "peak RSS {peak_kb} kB >= 25MB");
         }
@@ -145,8 +174,14 @@ fn perf_gate() {
 
     // stripped release binary < 20MB
     let size = std::fs::metadata(bin()).unwrap().len();
-    eprintln!("perf: binary size = {:.1} MB", size as f64 / 1024.0 / 1024.0);
+    eprintln!(
+        "perf: binary size = {:.1} MB",
+        size as f64 / 1024.0 / 1024.0
+    );
     if GATE {
-        assert!(size < 20 * 1024 * 1024, "binary {size} bytes >= 20MB (release profile not stripped?)");
+        assert!(
+            size < 20 * 1024 * 1024,
+            "binary {size} bytes >= 20MB (release profile not stripped?)"
+        );
     }
 }

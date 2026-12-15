@@ -67,27 +67,73 @@ fn verify_catches_all_four_seeded_bugs_with_exact_file_line() {
         assert!(kinds.contains(&k), "missing {k:?} in {kinds:?}");
     }
 
-    let fr = errors.iter().find(|m| m.kind == MismatchKind::FieldRemoved).unwrap();
+    let fr = errors
+        .iter()
+        .find(|m| m.kind == MismatchKind::FieldRemoved)
+        .unwrap();
     let c = fr.consumer.as_ref().unwrap();
-    assert!(c.file.ends_with("frontend/src/api.ts"), "consumer file: {}", c.file);
+    assert!(
+        c.file.ends_with("frontend/src/api.ts"),
+        "consumer file: {}",
+        c.file
+    );
     assert_eq!(c.line, line_of(&root, "frontend/src/api.ts", "totalAmount"));
-    assert!(fr.producer.as_ref().unwrap().file.ends_with("backend/src/models.rs"));
+    assert!(fr
+        .producer
+        .as_ref()
+        .unwrap()
+        .file
+        .ends_with("backend/src/models.rs"));
 
-    let me = errors.iter().find(|m| m.kind == MismatchKind::MissingEndpoint).unwrap();
-    assert_eq!(me.consumer.as_ref().unwrap().line, line_of(&root, "frontend/src/api.ts", "axios.delete"));
-    assert!(me.consumer.as_ref().unwrap().name.starts_with("DELETE /api/orders"));
+    let me = errors
+        .iter()
+        .find(|m| m.kind == MismatchKind::MissingEndpoint)
+        .unwrap();
+    assert_eq!(
+        me.consumer.as_ref().unwrap().line,
+        line_of(&root, "frontend/src/api.ts", "axios.delete")
+    );
+    assert!(me
+        .consumer
+        .as_ref()
+        .unwrap()
+        .name
+        .starts_with("DELETE /api/orders"));
 
-    let mk = errors.iter().find(|m| m.kind == MismatchKind::MissingEnvKey).unwrap();
+    let mk = errors
+        .iter()
+        .find(|m| m.kind == MismatchKind::MissingEnvKey)
+        .unwrap();
     assert_eq!(mk.consumer.as_ref().unwrap().name, "API_KEY");
-    assert_eq!(mk.consumer.as_ref().unwrap().line, line_of(&root, "backend/src/main.rs", "var(\"API_KEY\")"));
+    assert_eq!(
+        mk.consumer.as_ref().unwrap().line,
+        line_of(&root, "backend/src/main.rs", "var(\"API_KEY\")")
+    );
 
-    let sc = errors.iter().find(|m| m.kind == MismatchKind::SchemaColumnDrift).unwrap();
-    assert!(sc.consumer.as_ref().unwrap().file.ends_with("backend/src/db.rs"));
-    assert_eq!(sc.consumer.as_ref().unwrap().line, line_of(&root, "backend/src/db.rs", "SELECT id, name"));
-    assert!(sc.producer.as_ref().unwrap().file.ends_with("migrations/002_drop_name.sql"));
+    let sc = errors
+        .iter()
+        .find(|m| m.kind == MismatchKind::SchemaColumnDrift)
+        .unwrap();
+    assert!(sc
+        .consumer
+        .as_ref()
+        .unwrap()
+        .file
+        .ends_with("backend/src/db.rs"));
+    assert_eq!(
+        sc.consumer.as_ref().unwrap().line,
+        line_of(&root, "backend/src/db.rs", "SELECT id, name")
+    );
+    assert!(sc
+        .producer
+        .as_ref()
+        .unwrap()
+        .file
+        .ends_with("migrations/002_drop_name.sql"));
 
     // warnings still surfaced at full severity
-    assert!(mm.iter().any(|m| m.kind == MismatchKind::OrphanEnvVar && m.producer.as_ref().unwrap().name == "LEGACY_FEATURE_FLAG"));
+    assert!(mm.iter().any(|m| m.kind == MismatchKind::OrphanEnvVar
+        && m.producer.as_ref().unwrap().name == "LEGACY_FEATURE_FLAG"));
 }
 
 #[test]
@@ -95,15 +141,30 @@ fn trace_seam_shows_full_blast_radius() {
     let root = temp_fixture("trace");
     let nodes = indexed(&root);
     let t = diff::trace(&nodes, "/api/orders", None);
-    assert!(t.producers.iter().any(|n| n.kind == NodeKind::Route && n.name.contains("/api/orders")));
-    assert!(t.consumers.iter().any(|n| n.kind == NodeKind::FetchCall && n.name.contains("/api/orders")));
+    assert!(t
+        .producers
+        .iter()
+        .any(|n| n.kind == NodeKind::Route && n.name.contains("/api/orders")));
+    assert!(t
+        .consumers
+        .iter()
+        .any(|n| n.kind == NodeKind::FetchCall && n.name.contains("/api/orders")));
 
     let t = diff::trace(&nodes, "totalAmount", None);
-    assert!(t.consumers.iter().any(|n| n.name == "OrderResponse.totalAmount"));
+    assert!(t
+        .consumers
+        .iter()
+        .any(|n| n.name == "OrderResponse.totalAmount"));
 
     let t = diff::trace(&nodes, "users.name", None);
-    assert!(t.producers.iter().any(|n| n.kind == NodeKind::Column && n.name == "users.name"));
-    assert!(t.consumers.iter().any(|n| n.kind == NodeKind::SqlRef && n.name == "users.name"));
+    assert!(t
+        .producers
+        .iter()
+        .any(|n| n.kind == NodeKind::Column && n.name == "users.name"));
+    assert!(t
+        .consumers
+        .iter()
+        .any(|n| n.kind == NodeKind::SqlRef && n.name == "users.name"));
 }
 
 #[test]
@@ -111,15 +172,24 @@ fn dead_contracts_and_seam_map() {
     let root = temp_fixture("dead");
     let nodes = indexed(&root);
     let dead = diff::dead_contracts(&nodes);
-    assert!(dead.iter().any(|d| d.kind == "unused_route" && d.node.name.contains("/api/health")));
-    assert!(dead.iter().any(|d| d.kind == "fetch_without_route" && d.node.name.starts_with("DELETE")));
-    assert!(dead.iter().any(|d| d.kind == "unused_env_key" && d.node.name == "LEGACY_FEATURE_FLAG"));
+    assert!(dead
+        .iter()
+        .any(|d| d.kind == "unused_route" && d.node.name.contains("/api/health")));
+    assert!(dead
+        .iter()
+        .any(|d| d.kind == "fetch_without_route" && d.node.name.starts_with("DELETE")));
+    assert!(dead
+        .iter()
+        .any(|d| d.kind == "unused_env_key" && d.node.name == "LEGACY_FEATURE_FLAG"));
 
     let map = diff::seam_map(&nodes);
     assert!(map.totals.get("route").copied().unwrap_or(0) >= 4);
     assert!(map.totals.get("fetch_call").copied().unwrap_or(0) >= 2);
     assert!(map.totals.get("env_key").copied().unwrap_or(0) >= 5);
-    assert!(map.boundaries.iter().all(|b| b.producers > 0 && b.consumers > 0));
+    assert!(map
+        .boundaries
+        .iter()
+        .all(|b| b.producers > 0 && b.consumers > 0));
 }
 
 fn hook_payload(root: &Path, rel: &str) -> String {
@@ -141,7 +211,10 @@ fn hook_warns_on_broken_edit_and_goes_silent_after_fixes() {
     assert!(out.contains("FIELD_REMOVED"), "hook out: {out}");
     assert!(out.contains("MISSING_ENDPOINT"), "hook out: {out}");
     assert!(out.contains("frontend/src/api.ts:8"), "hook out: {out}");
-    assert!(out.lines().count() <= 10, "hook output must stay under 10 lines");
+    assert!(
+        out.lines().count() <= 10,
+        "hook output must stay under 10 lines"
+    );
 
     // fix api.ts: total_amount wire name + existing route
     let fixed_api = r#"import axios from "axios";
@@ -167,28 +240,48 @@ export const base = API_BASE;
 "#;
     std::fs::write(root.join("frontend/src/api.ts"), fixed_api).unwrap();
     let out = handle_payload(&hook_payload(&root, "frontend/src/api.ts")).unwrap();
-    assert!(out.is_empty(), "expected silence after api.ts fix, got: {out}");
+    assert!(
+        out.is_empty(),
+        "expected silence after api.ts fix, got: {out}"
+    );
 
     // 2. main.rs: MISSING_ENV_KEY for API_KEY
     let out = handle_payload(&hook_payload(&root, "backend/src/main.rs")).unwrap();
     assert!(out.contains("MISSING_ENV_KEY"), "hook out: {out}");
     let main = std::fs::read_to_string(root.join("backend/src/main.rs")).unwrap();
-    std::fs::write(root.join("backend/src/main.rs"), main.replace("API_KEY", "API_BASE_URL")).unwrap();
+    std::fs::write(
+        root.join("backend/src/main.rs"),
+        main.replace("API_KEY", "API_BASE_URL"),
+    )
+    .unwrap();
     let out = handle_payload(&hook_payload(&root, "backend/src/main.rs")).unwrap();
-    assert!(out.is_empty(), "expected silence after main.rs fix, got: {out}");
+    assert!(
+        out.is_empty(),
+        "expected silence after main.rs fix, got: {out}"
+    );
 
     // 3. db.rs: SCHEMA_COLUMN_DRIFT for users.name
     let out = handle_payload(&hook_payload(&root, "backend/src/db.rs")).unwrap();
     assert!(out.contains("SCHEMA_COLUMN_DRIFT"), "hook out: {out}");
     let db = std::fs::read_to_string(root.join("backend/src/db.rs")).unwrap();
-    std::fs::write(root.join("backend/src/db.rs"), db.replace("id, name", "id, email")).unwrap();
+    std::fs::write(
+        root.join("backend/src/db.rs"),
+        db.replace("id, name", "id, email"),
+    )
+    .unwrap();
     let out = handle_payload(&hook_payload(&root, "backend/src/db.rs")).unwrap();
-    assert!(out.is_empty(), "expected silence after db.rs fix, got: {out}");
+    assert!(
+        out.is_empty(),
+        "expected silence after db.rs fix, got: {out}"
+    );
 
     // whole repo is now error-clean
     let nodes = indexed(&root);
     let errors = diff::severity_filter(diff::verify(&nodes), Some("error"));
-    assert!(errors.is_empty(), "expected no errors after fixes: {errors:?}");
+    assert!(
+        errors.is_empty(),
+        "expected no errors after fixes: {errors:?}"
+    );
 }
 
 #[test]
@@ -206,7 +299,11 @@ fn mcp_stdio_tools_list_and_call() {
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-06-18","capabilities":{{}},"clientInfo":{{"name":"test","version":"0"}}}}}}"#).unwrap();
-    writeln!(stdin, r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#).unwrap();
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+    )
+    .unwrap();
     writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list"}}"#).unwrap();
     writeln!(stdin, r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"verify_seams","arguments":{{"severity":"error"}}}}}}"#).unwrap();
     writeln!(stdin, r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"trace_seam","arguments":{{"query":"/api/orders"}}}}}}"#).unwrap();
@@ -233,27 +330,35 @@ fn mcp_stdio_tools_list_and_call() {
     let mut got_trace = false;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while std::time::Instant::now() < deadline && !(got_list && got_verify && got_trace) {
-        match rx.recv_timeout(std::time::Duration::from_millis(500)) {
-            Ok(line) => {
-                if line.contains(r#""id":2"#) {
-                    for tool in ["verify_seams", "trace_seam", "find_dead_contracts", "seam_map"] {
-                        assert!(line.contains(tool), "tools/list missing {tool}: {line}");
-                    }
-                    got_list = true;
+        if let Ok(line) = rx.recv_timeout(std::time::Duration::from_millis(500)) {
+            if line.contains(r#""id":2"#) {
+                for tool in [
+                    "verify_seams",
+                    "trace_seam",
+                    "find_dead_contracts",
+                    "seam_map",
+                ] {
+                    assert!(line.contains(tool), "tools/list missing {tool}: {line}");
                 }
-                if line.contains(r#""id":3"#) && line.contains("MISSING_ENDPOINT") && line.contains("SCHEMA_COLUMN_DRIFT") {
-                    got_verify = true;
-                }
-                if line.contains(r#""id":4"#) && line.contains("/api/orders") {
-                    got_trace = true;
-                }
+                got_list = true;
             }
-            Err(_) => {}
+            if line.contains(r#""id":3"#)
+                && line.contains("MISSING_ENDPOINT")
+                && line.contains("SCHEMA_COLUMN_DRIFT")
+            {
+                got_verify = true;
+            }
+            if line.contains(r#""id":4"#) && line.contains("/api/orders") {
+                got_trace = true;
+            }
         }
     }
     let _ = child.kill();
     let _ = child.wait();
     assert!(got_list, "tools/list response missing");
-    assert!(got_verify, "tools/call verify_seams did not report the seeded errors");
+    assert!(
+        got_verify,
+        "tools/call verify_seams did not report the seeded errors"
+    );
     assert!(got_trace, "tools/call trace_seam did not return the route");
 }

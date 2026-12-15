@@ -26,10 +26,20 @@ export async function del(id: number) {
         .filter(|n| n.kind == NodeKind::FetchCall)
         .map(|n| n.name.as_str())
         .collect();
-    assert!(fetches.contains(&"GET /api/orders/*"), "fetches: {fetches:?}");
-    assert!(fetches.contains(&"DELETE /api/orders/*"), "fetches: {fetches:?}");
-    assert!(nodes.iter().any(|n| n.kind == NodeKind::JsonField && n.name == "Order.total" && n.detail == "number"));
-    assert!(nodes.iter().any(|n| n.kind == NodeKind::EnvRead && n.name == "API_BASE_URL"));
+    assert!(
+        fetches.contains(&"GET /api/orders/*"),
+        "fetches: {fetches:?}"
+    );
+    assert!(
+        fetches.contains(&"DELETE /api/orders/*"),
+        "fetches: {fetches:?}"
+    );
+    assert!(nodes
+        .iter()
+        .any(|n| n.kind == NodeKind::JsonField && n.name == "Order.total" && n.detail == "number"));
+    assert!(nodes
+        .iter()
+        .any(|n| n.kind == NodeKind::EnvRead && n.name == "API_BASE_URL"));
 }
 
 #[test]
@@ -54,32 +64,66 @@ pub fn q() {
 }
 "#;
     let nodes = extract_file("src/main.rs", src);
-    assert!(nodes.iter().any(|n| n.kind == NodeKind::Route && n.name == "GET /api/orders/*"), "routes: {:?}", nodes.iter().filter(|n| n.kind == NodeKind::Route).map(|n| &n.name).collect::<Vec<_>>());
-    assert!(nodes.iter().any(|n| n.kind == NodeKind::JsonField && n.name == "Order.totalAmount" && n.detail == "f64"));
-    assert!(nodes.iter().any(|n| n.kind == NodeKind::JsonField && n.name == "Order.id" && n.detail == "u64"));
-    assert!(nodes.iter().any(|n| n.kind == NodeKind::SqlRef && n.name == "users.name"));
-    assert!(nodes.iter().any(|n| n.kind == NodeKind::EnvRead && n.name == "DATABASE_URL"));
+    assert!(
+        nodes
+            .iter()
+            .any(|n| n.kind == NodeKind::Route && n.name == "GET /api/orders/*"),
+        "routes: {:?}",
+        nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::Route)
+            .map(|n| &n.name)
+            .collect::<Vec<_>>()
+    );
+    assert!(nodes.iter().any(|n| n.kind == NodeKind::JsonField
+        && n.name == "Order.totalAmount"
+        && n.detail == "f64"));
+    assert!(nodes
+        .iter()
+        .any(|n| n.kind == NodeKind::JsonField && n.name == "Order.id" && n.detail == "u64"));
+    assert!(nodes
+        .iter()
+        .any(|n| n.kind == NodeKind::SqlRef && n.name == "users.name"));
+    assert!(nodes
+        .iter()
+        .any(|n| n.kind == NodeKind::EnvRead && n.name == "DATABASE_URL"));
 }
 
 #[test]
 fn sql_ddl_present_and_dropped() {
     let ddl = "-- create users\nCREATE TABLE users (\n  id INTEGER PRIMARY KEY,\n  name TEXT\n);\nALTER TABLE users DROP COLUMN name;\n";
     let nodes = extract_file("migrations/001.sql", ddl);
-    assert!(nodes.iter().any(|n| n.kind == NodeKind::Column && n.name == "users.id" && n.shape == "present"));
-    assert!(nodes.iter().any(|n| n.kind == NodeKind::Column && n.name == "users.name" && n.shape == "present"));
-    assert!(nodes.iter().any(|n| n.kind == NodeKind::Column && n.name == "users.name" && n.shape == "dropped"));
+    assert!(nodes
+        .iter()
+        .any(|n| n.kind == NodeKind::Column && n.name == "users.id" && n.shape == "present"));
+    assert!(nodes
+        .iter()
+        .any(|n| n.kind == NodeKind::Column && n.name == "users.name" && n.shape == "present"));
+    assert!(nodes
+        .iter()
+        .any(|n| n.kind == NodeKind::Column && n.name == "users.name" && n.shape == "dropped"));
     // the comment must not leak identifiers (regression: "001.sql" was once parsed as table.column)
     assert!(!nodes.iter().any(|n| n.kind == NodeKind::SqlRef));
 }
 
 #[test]
 fn env_file_and_compose_environment() {
-    let nodes = extract_file(".env.example", "DATABASE_URL=postgres://x\n# comment\nPORT=8080\n");
-    assert_eq!(nodes.iter().filter(|n| n.kind == NodeKind::EnvKey).count(), 2);
+    let nodes = extract_file(
+        ".env.example",
+        "DATABASE_URL=postgres://x\n# comment\nPORT=8080\n",
+    );
+    assert_eq!(
+        nodes.iter().filter(|n| n.kind == NodeKind::EnvKey).count(),
+        2
+    );
 
     let yml = "services:\n  db:\n    image: postgres\n    environment:\n      POSTGRES_USER: shop\n      - LEGACY=1\n";
     let nodes = extract_file("docker-compose.yml", yml);
-    let keys: Vec<&str> = nodes.iter().filter(|n| n.kind == NodeKind::EnvKey).map(|n| n.name.as_str()).collect();
+    let keys: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::EnvKey)
+        .map(|n| n.name.as_str())
+        .collect();
     assert!(keys.contains(&"POSTGRES_USER"), "keys: {keys:?}");
     assert!(keys.contains(&"LEGACY"), "keys: {keys:?}");
 }
@@ -94,7 +138,10 @@ fn diff_route_matching_with_path_params() {
     assert!(!route_path_matches(&p, &c2));
     // Flask-style <id> params normalize to a wildcard too
     let f = normalize_route_path("/api/orders/<id>");
-    assert!(route_path_matches(&f, &normalize_route_path("/api/orders/42")));
+    assert!(route_path_matches(
+        &f,
+        &normalize_route_path("/api/orders/42")
+    ));
 }
 
 #[test]
@@ -120,15 +167,42 @@ export async function load(id: number) {
 }
 "#;
     let nodes = extract_file("web/api.ts", src);
-    let fetches: Vec<&str> = nodes.iter().filter(|n| n.kind == NodeKind::FetchCall).map(|n| n.name.as_str()).collect();
-    assert!(fetches.contains(&"GET /api/orders/*"), "fetches: {fetches:?}");
-    assert!(fetches.contains(&"POST /api/orders"), "fetches: {fetches:?}");
-    assert!(fetches.contains(&"GET /api/orders"), "react-query path: {fetches:?}");
-    let routes: Vec<&str> = nodes.iter().filter(|n| n.kind == NodeKind::Route).map(|n| n.name.as_str()).collect();
+    let fetches: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::FetchCall)
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(
+        fetches.contains(&"GET /api/orders/*"),
+        "fetches: {fetches:?}"
+    );
+    assert!(
+        fetches.contains(&"POST /api/orders"),
+        "fetches: {fetches:?}"
+    );
+    assert!(
+        fetches.contains(&"GET /api/orders"),
+        "react-query path: {fetches:?}"
+    );
+    let routes: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Route)
+        .map(|n| n.name.as_str())
+        .collect();
     assert!(routes.contains(&"GET /api/orders/*"), "routes: {routes:?}");
-    assert!(routes.contains(&"DELETE /api/orders/*"), "routes: {routes:?}");
-    let cols: Vec<&str> = nodes.iter().filter(|n| n.kind == NodeKind::Column).map(|n| n.name.as_str()).collect();
-    assert!(cols.contains(&"users.id") && cols.contains(&"users.email_address"), "cols: {cols:?}");
+    assert!(
+        routes.contains(&"DELETE /api/orders/*"),
+        "routes: {routes:?}"
+    );
+    let cols: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Column)
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(
+        cols.contains(&"users.id") && cols.contains(&"users.email_address"),
+        "cols: {cols:?}"
+    );
 }
 
 #[test]
@@ -141,8 +215,15 @@ fn q() {
 }
 "##;
     let nodes = extract_file("src/db.rs", src);
-    let refs: Vec<&str> = nodes.iter().filter(|n| n.kind == NodeKind::SqlRef).map(|n| n.name.as_str()).collect();
-    assert!(refs.contains(&"users.id") && refs.contains(&"users.email"), "refs: {refs:?}");
+    let refs: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::SqlRef)
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(
+        refs.contains(&"users.id") && refs.contains(&"users.email"),
+        "refs: {refs:?}"
+    );
     assert!(refs.contains(&"orders.id"), "refs: {refs:?}");
     assert!(refs.contains(&"users.name"), "refs: {refs:?}");
 }
@@ -164,7 +245,10 @@ model User {
         .map(|n| (n.name.as_str(), n.shape.as_str()))
         .collect();
     assert!(cols.contains(&("users.id", "present")), "cols: {cols:?}");
-    assert!(cols.contains(&("users.email_address", "present")), "cols: {cols:?}");
+    assert!(
+        cols.contains(&("users.email_address", "present")),
+        "cols: {cols:?}"
+    );
     assert!(cols.contains(&("users.name", "present")), "cols: {cols:?}");
 }
 
@@ -193,15 +277,40 @@ def q():
     cur.execute("SELECT id, name FROM users WHERE id = %s")
 "#;
     let nodes = extract_file("app/main.py", src);
-    let routes: Vec<&str> = nodes.iter().filter(|n| n.kind == NodeKind::Route).map(|n| n.name.as_str()).collect();
+    let routes: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Route)
+        .map(|n| n.name.as_str())
+        .collect();
     assert!(routes.contains(&"GET /api/orders/*"), "routes: {routes:?}");
     assert!(routes.contains(&"POST /api/orders"), "routes: {routes:?}");
-    let fields: Vec<&str> = nodes.iter().filter(|n| n.kind == NodeKind::JsonField).map(|n| n.name.as_str()).collect();
-    assert!(fields.contains(&"Order.id") && fields.contains(&"Order.total_amount"), "fields: {fields:?}");
-    let envs: Vec<&str> = nodes.iter().filter(|n| n.kind == NodeKind::EnvRead).map(|n| n.name.as_str()).collect();
-    assert!(envs.contains(&"DATABASE_URL") && envs.contains(&"API_KEY"), "envs: {envs:?}");
-    let refs: Vec<&str> = nodes.iter().filter(|n| n.kind == NodeKind::SqlRef).map(|n| n.name.as_str()).collect();
-    assert!(refs.contains(&"users.id") && refs.contains(&"users.name"), "refs: {refs:?}");
+    let fields: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::JsonField)
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(
+        fields.contains(&"Order.id") && fields.contains(&"Order.total_amount"),
+        "fields: {fields:?}"
+    );
+    let envs: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::EnvRead)
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(
+        envs.contains(&"DATABASE_URL") && envs.contains(&"API_KEY"),
+        "envs: {envs:?}"
+    );
+    let refs: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::SqlRef)
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(
+        refs.contains(&"users.id") && refs.contains(&"users.name"),
+        "refs: {refs:?}"
+    );
 }
 
 #[test]
@@ -228,15 +337,37 @@ func main() {
 }
 "#;
     let nodes = extract_file("main.go", src);
-    let routes: Vec<&str> = nodes.iter().filter(|n| n.kind == NodeKind::Route).map(|n| n.name.as_str()).collect();
+    let routes: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Route)
+        .map(|n| n.name.as_str())
+        .collect();
     assert!(routes.contains(&"GET /api/orders"), "routes: {routes:?}");
     assert!(routes.contains(&"GET /api/orders/*"), "routes: {routes:?}");
-    let fields: Vec<&str> = nodes.iter().filter(|n| n.kind == NodeKind::JsonField).map(|n| n.name.as_str()).collect();
-    assert!(fields.contains(&"Order.id") && fields.contains(&"Order.total_amount"), "fields: {fields:?}");
-    let envs: Vec<&str> = nodes.iter().filter(|n| n.kind == NodeKind::EnvRead).map(|n| n.name.as_str()).collect();
+    let fields: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::JsonField)
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(
+        fields.contains(&"Order.id") && fields.contains(&"Order.total_amount"),
+        "fields: {fields:?}"
+    );
+    let envs: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::EnvRead)
+        .map(|n| n.name.as_str())
+        .collect();
     assert!(envs.contains(&"API_KEY"), "envs: {envs:?}");
-    let refs: Vec<&str> = nodes.iter().filter(|n| n.kind == NodeKind::SqlRef).map(|n| n.name.as_str()).collect();
-    assert!(refs.contains(&"users.id") && refs.contains(&"users.name"), "refs: {refs:?}");
+    let refs: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::SqlRef)
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(
+        refs.contains(&"users.id") && refs.contains(&"users.name"),
+        "refs: {refs:?}"
+    );
 }
 
 #[test]
@@ -244,7 +375,15 @@ fn cross_language_field_drift_python_vs_ts() {
     use seam_core::diff;
     use seam_core::ir::{ContractNode, MismatchKind, NodeKind};
     let node = |lang: &str, name: &str, shape: &str, detail: &str| {
-        ContractNode::new(NodeKind::JsonField, lang, "f", 1, name.to_string(), shape.to_string(), detail.to_string())
+        ContractNode::new(
+            NodeKind::JsonField,
+            lang,
+            "f",
+            1,
+            name.to_string(),
+            shape.to_string(),
+            detail.to_string(),
+        )
     };
     let nodes = vec![
         node("python", "Order", "class", ""),
@@ -255,11 +394,13 @@ fn cross_language_field_drift_python_vs_ts() {
     ];
     let mm = diff::verify(&nodes);
     assert!(
-        mm.iter().any(|m| m.kind == MismatchKind::FieldRemoved && m.message.contains("Order.total")),
+        mm.iter()
+            .any(|m| m.kind == MismatchKind::FieldRemoved && m.message.contains("Order.total")),
         "mm: {mm:?}"
     );
     assert!(
-        mm.iter().any(|m| m.kind == MismatchKind::TypeMismatch && m.message.contains("Order.id")),
+        mm.iter()
+            .any(|m| m.kind == MismatchKind::TypeMismatch && m.message.contains("Order.id")),
         "mm: {mm:?}"
     );
 }

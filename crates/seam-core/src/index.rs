@@ -1,6 +1,8 @@
-//! Repo walking (gitignore-aware) and language detection.
+//! Repo walking (gitignore-aware), language detection, and workspace path
+//! sandboxing.
 
-use std::path::{Path, PathBuf};
+use crate::error::{Result, SeamError};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {
@@ -36,7 +38,12 @@ pub fn lang_for(path: &Path) -> Option<Lang> {
     if name == ".env" || name.starts_with(".env.") || name.ends_with(".env") {
         return Some(Lang::Env);
     }
-    match path.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()).as_deref() {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_lowercase())
+        .as_deref()
+    {
         Some("rs") => Some(Lang::Rust),
         Some("ts") | Some("tsx") | Some("mts") | Some("cts") => Some(Lang::Ts),
         Some("js") | Some("jsx") | Some("mjs") | Some("cjs") => Some(Lang::Js),
@@ -49,7 +56,21 @@ pub fn lang_for(path: &Path) -> Option<Lang> {
     }
 }
 
-/// Walk the repo respecting .gitignore/.git/info/exclude; skip heavy/irrelevant dirs.
+/// Directories never walked or indexed, regardless of .gitignore.
+const SKIP_DIRS: [&str; 8] = [
+    "target",
+    "node_modules",
+    ".seam",
+    ".git",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+];
+
+/// Walk the repo respecting .gitignore/.git/info/exclude; skip heavy/irrelevant
+/// dirs and never follow symlinks (symlink loops are impossible with
+/// `follow_links(false)`, the `ignore` crate default, set explicitly here).
 pub fn walk_files(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for entry in ignore::WalkBuilder::new(root)
@@ -57,6 +78,7 @@ pub fn walk_files(root: &Path) -> Vec<PathBuf> {
         .git_ignore(true)
         .git_exclude(true)
         .git_global(true)
+        .follow_links(false) // no symlink loops
         .build()
     {
         let Ok(e) = entry else { continue };
@@ -64,16 +86,78 @@ pub fn walk_files(root: &Path) -> Vec<PathBuf> {
             continue;
         }
         let p = e.path();
-        let skip = p.components().any(|c| {
-            matches!(
-                c.as_os_str().to_str(),
-                Some("target") | Some("node_modules") | Some(".seam") | Some(".git") | Some("dist") | Some("build")
-            )
-        });
+        let skip = p
+            .components()
+            .any(|c| matches!(c.as_os_str().to_str(), Some(name) if SKIP_DIRS.contains(&name)));
         if !skip {
             out.push(p.to_path_buf());
         }
     }
     out.sort();
     out
+}
+
+/// Canonicalize `root` once (used as the sandbox anchor).
+pub fn canonical_root(root: &Path) -> PathBuf {
+    std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
+/// Resolve a repo-relative (or absolute) path against the workspace `root`,
+/// rejecting anything that escapes the root after canonicalization.
+///
+/// SECURITY: every path that enters the indexer from an MCP tool call or a
+/// hook payload goes through here. Canonicalization collapses `..`, `.` and
+/// symlinks, so `root/../../etc/passwd` or a symlink inside the repo pointing
+/// outside both resolve outside `root` and are rejected with
+/// [`SeamError::PathEscape`].
+pub fn resolve_in_root(root: &Path, input: &str) -> Result<PathBuf> {
+    let root = canonical_root(root);
+    let candidate = Path::new(input);
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        root.join(candidate)
+    };
+
+    // Canonicalize when the path exists (resolves symlinks); otherwise reject
+    // any lexical escape (`..` components) so non-existent paths can't sneak out.
+    let resolved = match std::fs::canonicalize(&joined) {
+        Ok(p) => p,
+        Err(_) => {
+            let mut norm = root.clone();
+            for comp in joined.components() {
+                match comp {
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        norm.pop();
+                    }
+                    Component::Normal(c) => norm.push(c),
+                    _ => {}
+                }
+            }
+            if norm.starts_with(&root) {
+                norm
+            } else {
+                return Err(SeamError::PathEscape {
+                    path: input.to_string(),
+                    root: root.display().to_string(),
+                });
+            }
+        }
+    };
+    if resolved.starts_with(&root) {
+        Ok(resolved)
+    } else {
+        Err(SeamError::PathEscape {
+            path: input.to_string(),
+            root: root.display().to_string(),
+        })
+    }
+}
+
+/// Repo-relative forward-slash path of `abs` under `root`.
+pub fn rel_path(root: &Path, abs: &Path) -> String {
+    abs.strip_prefix(root)
+        .map(|r| r.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| abs.to_string_lossy().replace('\\', "/"))
 }

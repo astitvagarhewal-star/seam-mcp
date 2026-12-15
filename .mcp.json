@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "seam-mcp": {
-      "command": "${CLAUDE_PLUGIN_ROOT}/scripts/run-seam.sh",
+      "command": "seam-mcp",
       "args": ["serve"]
     }
   }

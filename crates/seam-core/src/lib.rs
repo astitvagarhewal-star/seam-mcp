@@ -3,6 +3,10 @@
 
 pub mod db;
 pub mod diff;
+pub mod error;
 pub mod extract;
 pub mod index;
 pub mod ir;
+pub mod lazy_re;
+
+pub use error::{Result, SeamError};

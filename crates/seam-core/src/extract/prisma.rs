@@ -12,18 +12,29 @@
 //! lowercased model name). Regex-based like the SQL extractor: dependable for
 //! schema files and cheap to run per edit.
 
+use crate::extract::util::line_of;
+use crate::extract::ContractExtractor;
+use crate::index::Lang;
 use crate::ir::{ContractNode, NodeKind};
-use regex::Regex;
-use std::sync::LazyLock;
+use crate::lazy_re::{group, group_end, group_start, LazyRe};
 
-static RE_MODEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?m)^\s*model\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{"#).unwrap());
-static RE_FIELD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?m)^\s*([a-z_][a-z0-9_]*)\s+(\S[^\n]*)"#).unwrap());
-static RE_MAP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"@map\(\s*"([^"]+)""#).unwrap());
-static RE_TABLE_MAP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"@@map\(\s*"([^"]+)""#).unwrap());
-static RE_BLOCK_ATTR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?m)^\s*@@"#).unwrap());
+static RE_MODEL: LazyRe = LazyRe::new(r#"(?m)^\s*model\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{"#);
+static RE_FIELD: LazyRe = LazyRe::new(r#"(?m)^\s*([a-z_][a-z0-9_]*)\s+(\S[^\n]*)"#);
+static RE_MAP: LazyRe = LazyRe::new(r#"@map\(\s*"([^"]+)""#);
+static RE_TABLE_MAP: LazyRe = LazyRe::new(r#"@@map\(\s*"([^"]+)""#);
+static RE_BLOCK_ATTR: LazyRe = LazyRe::new(r#"(?m)^\s*@"#);
 
-fn line_of(text: &str, byte_offset: usize) -> u32 {
-    text[..byte_offset.min(text.len())].matches('\n').count() as u32 + 1
+/// Extractor for `*.prisma` files.
+pub struct PrismaExtractor;
+
+impl ContractExtractor for PrismaExtractor {
+    fn lang(&self) -> Lang {
+        Lang::Prisma
+    }
+
+    fn extract(&self, file: &str, text: &str, out: &mut Vec<ContractNode>) {
+        extract(file, text, out)
+    }
 }
 
 /// Find the matching close brace for the `{` at byte offset `open`.
@@ -47,27 +58,27 @@ fn block_end(text: &str, open: usize) -> usize {
 
 pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
     for cap in RE_MODEL.captures_iter(text) {
-        let model = &cap[1];
-        let open = cap.get(0).unwrap().end() - 1; // position of '{'
+        let model = group(&cap, 1);
+        let open = group_end(&cap, 0).saturating_sub(1); // position of '{'
         let end = block_end(text, open);
         let body = &text[open + 1..end];
         let table = RE_TABLE_MAP
             .captures(body)
-            .map(|c| c[1].to_lowercase())
+            .map(|c| group(&c, 1).to_lowercase())
             .unwrap_or_else(|| model.to_lowercase());
-        let line = line_of(text, cap.get(0).unwrap().start());
+        let line = line_of(text, group_start(&cap, 0));
         for fcap in RE_FIELD.captures_iter(body) {
-            let field = &fcap[1];
-            let fline = line_of(text, open + 1 + fcap.get(0).unwrap().start());
+            let field = group(&fcap, 1);
+            let fline = line_of(text, open + 1 + group_start(&fcap, 0));
             // skip block attributes (@@...) — RE_FIELD requires an identifier then a
-            // capitalized type, which @@ lines don't match, but be explicit anyway
-            if RE_BLOCK_ATTR.is_match(fcap.get(0).unwrap().as_str()) {
+            // type token, which @@ lines don't match, but be explicit anyway
+            if RE_BLOCK_ATTR.is_match(group(&fcap, 0)) {
                 continue;
             }
-            let rest = &fcap[2];
+            let rest = group(&fcap, 2);
             let col = RE_MAP
                 .captures(rest)
-                .map(|c| c[1].to_lowercase())
+                .map(|c| group(&c, 1).to_lowercase())
                 .unwrap_or_else(|| field.to_lowercase());
             let ty = rest.split_whitespace().next().unwrap_or("").to_string();
             out.push(ContractNode::new(

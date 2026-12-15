@@ -3,21 +3,33 @@
 //! Layout: `<root>/.seam/seam.db`. Files are keyed by blake3 hash so unchanged
 //! files are skipped in microseconds; re-indexing a file deletes and reinserts
 //! only its own nodes.
+//!
+//! Concurrency: every connection sets `journal_mode=WAL`, `synchronous=NORMAL`
+//! and `busy_timeout=5000`, so the persistent stdio MCP server and concurrent
+//! `hook-post-edit` processes never fail with `SQLITE_BUSY`. All tree-sitter
+//! parsing and rusqlite calls are invoked by seam-mcp inside
+//! `tokio::task::spawn_blocking` (bounded by a semaphore), keeping Tokio worker
+//! threads and stdio JSON-RPC framing non-blocking.
 
+use crate::error::{Result, SeamError};
 use crate::extract;
-use crate::ir::{ContractNode, NodeKind};
 use crate::index::lang_for;
-use anyhow::{Context, Result};
+use crate::ir::{ContractNode, NodeKind};
 use rusqlite::{params, Connection};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
+
+/// Files larger than this are never fed to tree-sitter (minified bundles would
+/// spike RSS); they are purged from the index and skipped cleanly.
+pub const MAX_FILE_BYTES: u64 = 1024 * 1024; // 1 MB
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS files (
     path TEXT PRIMARY KEY,
     hash TEXT NOT NULL,
     lang TEXT NOT NULL,
-    mtime INTEGER NOT NULL
+    mtime INTEGER NOT NULL,
+    size INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS nodes (
     id TEXT PRIMARY KEY,
@@ -42,40 +54,121 @@ pub struct Store {
 impl Store {
     pub fn open(root: &Path) -> Result<Store> {
         let dir = root.join(".seam");
-        std::fs::create_dir_all(&dir)?;
-        let conn = Connection::open(dir.join("seam.db")).context("open seam.db")?;
+        std::fs::create_dir_all(&dir).map_err(|e| SeamError::io(dir.display().to_string(), e))?;
+        let db = dir.join("seam.db");
+        let conn = Connection::open(&db)?;
+        // busy_timeout FIRST: switching journal_mode takes a lock and must be
+        // able to wait for a concurrent connection instead of failing instantly
+        // with SQLITE_BUSY. Then WAL + NORMAL, so concurrent readers/writer
+        // across the MCP server process and hook processes never lock up.
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        // Setting journal_mode=WAL can still race a concurrently-opened
+        // connection holding the lock (busy_timeout does not always apply to
+        // journal-mode switches), so re-check the mode and retry briefly;
+        // once the db is in WAL the switch is a no-op.
+        for attempt in 0..50u8 {
+            let mode: String = conn
+                .pragma_query_value(None, "journal_mode", |r| r.get(0))
+                .unwrap_or_default();
+            if mode.eq_ignore_ascii_case("wal") {
+                break;
+            }
+            match conn.pragma_update(None, "journal_mode", "WAL") {
+                Ok(()) => break,
+                Err(e) if attempt + 1 < 50 => {
+                    tracing::debug!(error = %e, attempt, "journal_mode=WAL busy, retrying");
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "could not set journal_mode=WAL; continuing with busy_timeout only"
+                    );
+                }
+            }
+        }
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(SCHEMA)?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
-        Ok(Store { root: root.to_path_buf(), conn })
+        // Migrate pre-`size` databases: add the column if it is missing.
+        let has_size: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('files') WHERE name = 'size'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_size {
+            conn.execute_batch("ALTER TABLE files ADD COLUMN size INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        Ok(Store {
+            root: root.to_path_buf(),
+            conn,
+        })
+    }
+
+    /// Absolute path of the SQLite file (used by tests to prove secrets are
+    /// never persisted on disk).
+    pub fn db_path(&self) -> PathBuf {
+        self.root.join(".seam").join("seam.db")
     }
 
     /// Index one repo-relative file. Returns Ok(true) if the file changed.
     pub fn index_file(&mut self, rel: &str) -> Result<bool> {
         let abs = self.root.join(rel);
-        let raw = match std::fs::read(&abs) {
-            Ok(t) => t,
+        let meta = match std::fs::metadata(&abs) {
+            Ok(m) => m,
             Err(_) => {
+                // deleted (or unreadable): purge its nodes
                 self.remove_file(rel)?;
                 return Ok(true);
             }
         };
-        let hash = blake3::hash(&raw).to_hex().to_string();
-        let text = String::from_utf8_lossy(&raw).into_owned();
-        let lang = lang_for(Path::new(rel)).map(|l| l.as_str().to_string()).unwrap_or_default();
-        let mtime = std::fs::metadata(&abs)
-            .and_then(|m| m.modified())
+        if !meta.is_file() {
+            self.remove_file(rel)?;
+            return Ok(true);
+        }
+        let size = meta.len();
+        if size > MAX_FILE_BYTES {
+            tracing::debug!(file = rel, size, "skipping file over the 1MB parse cap");
+            self.remove_file(rel)?;
+            return Ok(false);
+        }
+        let mtime = meta
+            .modified()
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
 
-        let prev: Option<String> = self
+        // Fast path: same mtime AND size as last index => content unchanged,
+        // skip the read + hash entirely (this is what makes hook re-indexing
+        // of untouched files free).
+        let prev: Option<(String, i64, i64)> = self
             .conn
-            .query_row("SELECT hash FROM files WHERE path = ?1", params![rel], |r| r.get(0))
+            .query_row(
+                "SELECT hash, mtime, size FROM files WHERE path = ?1",
+                params![rel],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
             .ok();
-        if prev.as_deref() == Some(hash.as_str()) {
+        if let Some((hash, pmtime, psize)) = &prev {
+            if *pmtime == mtime && *psize == size as i64 && !hash.is_empty() {
+                return Ok(false);
+            }
+        }
+
+        let raw = std::fs::read(&abs).map_err(|e| SeamError::io(abs.display().to_string(), e))?;
+        let hash = blake3::hash(&raw).to_hex().to_string();
+        if prev.as_ref().map(|(h, _, _)| h.as_str()) == Some(hash.as_str()) {
+            // content identical (mtime touched only): refresh mtime/size row
+            self.conn.execute(
+                "UPDATE files SET mtime = ?1, size = ?2 WHERE path = ?3",
+                params![mtime, size as i64, rel],
+            )?;
             return Ok(false);
         }
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let lang = lang_for(Path::new(rel))
+            .map(|l| l.as_str().to_string())
+            .unwrap_or_default();
 
         let nodes = extract::extract_file(rel, &text);
         let tx = self.conn.transaction()?;
@@ -84,20 +177,31 @@ impl Store {
             tx.execute(
                 "INSERT OR REPLACE INTO nodes (id, kind, lang, file, line, name, shape, detail)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![n.id, n.kind.as_str(), n.lang, n.file, n.line as i64, n.name, n.shape, n.detail],
+                params![
+                    n.id,
+                    n.kind.as_str(),
+                    n.lang,
+                    n.file,
+                    n.line as i64,
+                    n.name,
+                    n.shape,
+                    n.detail
+                ],
             )?;
         }
         tx.execute(
-            "INSERT OR REPLACE INTO files (path, hash, lang, mtime) VALUES (?1, ?2, ?3, ?4)",
-            params![rel, hash, lang, mtime],
+            "INSERT OR REPLACE INTO files (path, hash, lang, mtime, size) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![rel, hash, lang, mtime, size as i64],
         )?;
         tx.commit()?;
         Ok(true)
     }
 
     pub fn remove_file(&mut self, rel: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM nodes WHERE file = ?1", params![rel])?;
-        self.conn.execute("DELETE FROM files WHERE path = ?1", params![rel])?;
+        self.conn
+            .execute("DELETE FROM nodes WHERE file = ?1", params![rel])?;
+        self.conn
+            .execute("DELETE FROM files WHERE path = ?1", params![rel])?;
         Ok(())
     }
 

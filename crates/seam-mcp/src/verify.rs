@@ -2,6 +2,7 @@
 
 use seam_core::db::Store;
 use seam_core::diff;
+use seam_core::index::canonical_root;
 use std::path::PathBuf;
 
 #[derive(clap::Args)]
@@ -21,7 +22,14 @@ pub struct VerifyArgs {
 }
 
 pub fn run_verify(args: VerifyArgs) -> anyhow::Result<()> {
-    let root = std::fs::canonicalize(&args.root).unwrap_or_else(|_| args.root.clone());
+    let root = canonical_root(&args.root);
+    if let Some(paths) = &args.paths {
+        for p in paths {
+            if p.split('/').any(|seg| seg == "..") {
+                anyhow::bail!("path `{p}` must stay inside the workspace root");
+            }
+        }
+    }
     let mut store = Store::open(&root)?;
     let changed = store.index_repo()?;
     let nodes = store.all_nodes()?;
@@ -32,11 +40,19 @@ pub fn run_verify(args: VerifyArgs) -> anyhow::Result<()> {
     if args.json {
         println!("{}", serde_json::to_string_pretty(&mm)?);
     } else if mm.is_empty() {
-        println!("seam-mcp: all seams intact ({} nodes indexed, {changed} files changed)", nodes.len());
+        println!(
+            "seam-mcp: all seams intact ({} nodes indexed, {changed} files changed)",
+            nodes.len()
+        );
     } else {
         println!("seam-mcp: {} mismatch(es)", mm.len());
         for m in &mm {
-            println!("[{}] {} {}", m.kind.as_str(), m.severity.as_str(), m.message);
+            println!(
+                "[{}] {} {}",
+                m.kind.as_str(),
+                m.severity.as_str(),
+                m.message
+            );
             if let Some(p) = &m.producer {
                 println!("  producer: {}:{} ({})", p.file, p.line, p.name);
             }

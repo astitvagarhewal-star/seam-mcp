@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo build --release
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: package
+        shell: bash
+        run: |
+          case "${{ matrix.target }}" in
+            *-linux-*)  OS=linux ;;
+            *-darwin*)  OS=macos ;;
+            *-windows*) OS=windows ;;
+          esac
+          case "${{ matrix.target }}" in
+            x86_64*) ARCH=x64 ;;
+            aarch64*) ARCH=arm64 ;;
+          esac
+          NAME="seam-mcp-${OS}-${ARCH}"
+          mkdir -p dist
+          if [[ "$OS" == "windows" ]]; then
+            cp "target/${{ matrix.target }}/release/seam-mcp.exe" "dist/${NAME}.exe"
+            tar -czf "dist/${NAME}.tar.gz" -C dist "${NAME}.exe"
+          else
+            cp "target/${{ matrix.target }}/release/seam-mcp" "dist/${NAME}"
+            chmod +x "dist/${NAME}"
+            tar -czf "dist/${NAME}.tar.gz" -C dist "${NAME}"
+          fi
+          echo "artifact=dist/${NAME}.tar.gz" >> "$GITHUB_OUTPUT"
+
+      - name: upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: seam-mcp-${{ matrix.target }}
+          path: dist/seam-mcp-*.tar.gz
+
+      - name: attach to GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/seam-mcp-*.tar.gz

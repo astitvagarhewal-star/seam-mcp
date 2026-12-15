@@ -8,7 +8,8 @@ authors.workspace = true
 
 [dependencies]
 serde.workspace = true
-anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
 blake3.workspace = true
 ignore.workspace = true
 rusqlite.workspace = true

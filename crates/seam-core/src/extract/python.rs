@@ -3,40 +3,34 @@
 //! (consumers), and inline SQL strings (consumers).
 
 use crate::extract::sql;
+use crate::extract::util::{line_of, run_query, text_of};
+use crate::extract::ContractExtractor;
+use crate::index::Lang;
 use crate::ir::{normalize_route_path, ContractNode, NodeKind};
-use regex::Regex;
-use std::sync::LazyLock;
-use tree_sitter::{Node, Parser, Query, QueryCursor};
+use crate::lazy_re::{group, group_start, LazyRe};
 
-static RE_CLASS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?s)class\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*:\s*\n((?:[ \t]+[^\n]*\n?)+)"#).unwrap());
-static RE_FIELD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?m)^\s*([a-z_]\w*)\s*:\s*([A-Za-z_][\w\[\], .|]*)"#).unwrap());
-static RE_ENV_SUB: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"os\.environ\[\s*["']([A-Za-z_]\w*)["']\s*\]"#).unwrap());
-static RE_ENV_GET: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"os\.environ\.get\(\s*["']([A-Za-z_]\w*)["']"#).unwrap());
-static RE_GETENV: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"os\.getenv\(\s*["']([A-Za-z_]\w*)["']"#).unwrap());
-static RE_ROUTE_METHODS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"methods\s*=\s*\[\s*["'](\w+)"#).unwrap());
+static RE_CLASS: LazyRe =
+    LazyRe::new(r#"(?s)class\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*:\s*\n((?:[ \t]+[^\n]*\n?)+)"#);
+static RE_FIELD: LazyRe = LazyRe::new(r#"(?m)^\s*([a-z_]\w*)\s*:\s*([A-Za-z_][\w\[\], .|]*)"#);
+static RE_ENV_SUB: LazyRe = LazyRe::new(r#"os\.environ\[\s*["']([A-Za-z_]\w*)["']\s*\]"#);
+static RE_ENV_GET: LazyRe = LazyRe::new(r#"os\.environ\.get\(\s*["']([A-Za-z_]\w*)["']"#);
+static RE_GETENV: LazyRe = LazyRe::new(r#"os\.getenv\(\s*["']([A-Za-z_]\w*)["']"#);
+static RE_ROUTE_METHODS: LazyRe = LazyRe::new(r#"methods\s*=\s*\[\s*["'](\w+)"#);
 
-const HTTP_METHODS: [&str; 8] = ["get", "post", "put", "delete", "patch", "head", "options", "trace"];
+const HTTP_METHODS: [&str; 8] = [
+    "get", "post", "put", "delete", "patch", "head", "options", "trace",
+];
 
-fn line_of(text: &str, byte_offset: usize) -> u32 {
-    text[..byte_offset.min(text.len())].matches('\n').count() as u32 + 1
-}
+/// Extractor for `.py` files.
+pub struct PythonExtractor;
 
-fn text_of(node: Node, bytes: &[u8]) -> String {
-    node.utf8_text(bytes).unwrap_or("").to_string()
-}
+impl ContractExtractor for PythonExtractor {
+    fn lang(&self) -> Lang {
+        Lang::Python
+    }
 
-fn run_query(language: &tree_sitter::Language, root: Node, bytes: &[u8], src: &str, mut f: impl FnMut(Node)) {
-    use streaming_iterator::StreamingIteratorMut;
-    let Ok(q) = Query::new(language, src) else { return };
-    let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(&q, root, bytes);
-    while let Some(m) = matches.next_mut() {
-        for cap in m.captures() {
-            f(cap.node);
-        }
+    fn extract(&self, file: &str, text: &str, out: &mut Vec<ContractNode>) {
+        extract(file, text, out)
     }
 }
 
@@ -50,7 +44,10 @@ fn strip_py_string(s: &str) -> String {
     }
     let q = &t[i..];
     if let Some(rest) = q.strip_prefix("\"\"\"").or_else(|| q.strip_prefix("'''")) {
-        rest.strip_suffix("\"\"\"").or_else(|| rest.strip_suffix("'''")).unwrap_or(rest).to_string()
+        rest.strip_suffix("\"\"\"")
+            .or_else(|| rest.strip_suffix("'''"))
+            .unwrap_or(rest)
+            .to_string()
     } else {
         q.trim_matches('"').trim_matches('\'').to_string()
     }
@@ -58,11 +55,9 @@ fn strip_py_string(s: &str) -> String {
 
 pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
     let language: tree_sitter::Language = tree_sitter_python::LANGUAGE.into();
-    let mut parser = Parser::new();
-    if parser.set_language(&language).is_err() {
+    let Some(tree) = crate::extract::util::parse(&language, text) else {
         return;
-    }
-    let Some(tree) = parser.parse(text, None) else { return };
+    };
     let root = tree.root_node();
     let bytes = text.as_bytes();
 
@@ -73,11 +68,15 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
             if child.kind() != "decorator" {
                 continue;
             }
-            let Some(call) = child.named_child(0) else { continue };
+            let Some(call) = child.named_child(0) else {
+                continue;
+            };
             if !matches!(call.kind(), "call" | "call_expression") {
                 continue;
             }
-            let Some(fn_node) = call.child_by_field_name("function") else { continue };
+            let Some(fn_node) = call.child_by_field_name("function") else {
+                continue;
+            };
             if !matches!(fn_node.kind(), "attribute" | "attribute_expression") {
                 continue;
             }
@@ -85,7 +84,9 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
                 .child_by_field_name("attribute")
                 .map(|n| text_of(n, bytes).to_lowercase())
                 .unwrap_or_default();
-            let Some(args) = call.child_by_field_name("arguments") else { continue };
+            let Some(args) = call.child_by_field_name("arguments") else {
+                continue;
+            };
             let args_text = text_of(args, bytes);
             let mut ac = args.walk();
             let mut children = args.children(&mut ac);
@@ -101,7 +102,7 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
             } else if attr == "route" {
                 RE_ROUTE_METHODS
                     .captures(&args_text)
-                    .map(|c| c[1].to_lowercase())
+                    .map(|c| group(&c, 1).to_lowercase())
                     .unwrap_or_else(|| "get".to_string())
             } else {
                 continue;
@@ -124,43 +125,57 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
         if let Ok(s) = n.utf8_text(bytes) {
             let inner = strip_py_string(s);
             if sql::looks_like_sql(&inner) {
-                sql::push_sql_string_refs(file, "python", text, n.start_position().row as u32 + 1, &inner, out);
+                sql::push_sql_string_refs(
+                    file,
+                    "python",
+                    text,
+                    n.start_position().row as u32 + 1,
+                    &inner,
+                    out,
+                );
             }
         }
     });
 
     // Pydantic models: class Order(BaseModel): ... field: Type lines
     for cap in RE_CLASS.captures_iter(text) {
-        if !cap[2].contains("BaseModel") {
+        if !group(&cap, 2).contains("BaseModel") {
             continue;
         }
-        let cname = &cap[1];
-        let body = &cap[3];
-        let base = cap.get(0).unwrap().start();
-        let line = line_of(text, base);
-        out.push(ContractNode::new(NodeKind::JsonField, "python", file, line, cname.to_string(), "class".to_string(), String::new()));
+        let cname = group(&cap, 1);
+        let body = group(&cap, 3);
+        let line = line_of(text, group_start(&cap, 0));
+        out.push(ContractNode::new(
+            NodeKind::JsonField,
+            "python",
+            file,
+            line,
+            cname.to_string(),
+            "class".to_string(),
+            String::new(),
+        ));
         for f in RE_FIELD.captures_iter(body) {
             out.push(ContractNode::new(
                 NodeKind::JsonField,
                 "python",
                 file,
-                line_of(text, cap.get(3).unwrap().start() + f.get(0).unwrap().start()),
-                format!("{cname}.{}", &f[1]),
+                line_of(text, group_start(&cap, 3) + group_start(&f, 0)),
+                format!("{cname}.{}", group(&f, 1)),
                 cname.to_string(),
-                f[2].trim().to_string(),
+                group(&f, 2).trim().to_string(),
             ));
         }
     }
 
     // env reads: os.environ["X"], os.environ.get("X"), os.getenv("X")
-    for re in [&*RE_ENV_SUB, &*RE_ENV_GET, &*RE_GETENV] {
+    for re in [&RE_ENV_SUB, &RE_ENV_GET, &RE_GETENV] {
         for cap in re.captures_iter(text) {
             out.push(ContractNode::new(
                 NodeKind::EnvRead,
                 "python",
                 file,
-                line_of(text, cap.get(0).unwrap().start()),
-                cap[1].to_string(),
+                line_of(text, group_start(&cap, 0)),
+                group(&cap, 1).to_string(),
                 "os.environ".to_string(),
                 String::new(),
             ));

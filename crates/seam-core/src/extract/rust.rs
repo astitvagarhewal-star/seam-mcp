@@ -2,55 +2,74 @@
 //! producers), `std::env::var` / `env!` reads (consumers), inline SQL strings.
 
 use crate::extract::sql;
+use crate::extract::util::{run_query, text_of};
+use crate::extract::ContractExtractor;
+use crate::index::Lang;
 use crate::ir::{normalize_route_path, ContractNode, NodeKind};
-use regex::Regex;
-use std::sync::LazyLock;
-use tree_sitter::{Node, Parser, Query, QueryCursor};
+use crate::lazy_re::{group, LazyRe};
 
-const HTTP_METHODS: [&str; 8] = ["get", "post", "put", "delete", "patch", "head", "options", "trace"];
+const HTTP_METHODS: [&str; 8] = [
+    "get", "post", "put", "delete", "patch", "head", "options", "trace",
+];
 
-static RE_STRING_IN_TOKENS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""([^"]*)""#).unwrap());
-static RE_RAW_STRING_IN_TOKENS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r##"r#+"(.*?)"#+"##).unwrap());
-static RE_SERDE_RENAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"rename\s*=\s*"([^"]+)""#).unwrap());
+static RE_STRING_IN_TOKENS: LazyRe = LazyRe::new(r#""([^"]*)""#);
+static RE_RAW_STRING_IN_TOKENS: LazyRe = LazyRe::new(r##"r#+"(.*?)"#+"##);
+static RE_SERDE_RENAME: LazyRe = LazyRe::new(r#"rename\s*=\s*"([^"]+)""#);
+
+/// Extractor for `.rs` files.
+pub struct RustExtractor;
+
+impl ContractExtractor for RustExtractor {
+    fn lang(&self) -> Lang {
+        Lang::Rust
+    }
+
+    fn extract(&self, file: &str, text: &str, out: &mut Vec<ContractNode>) {
+        extract(file, text, out)
+    }
+}
 
 pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
     let language: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
-    let mut parser = Parser::new();
-    if parser.set_language(&language).is_err() {
+    let Some(tree) = crate::extract::util::parse(&language, text) else {
         return;
-    }
-    let Some(tree) = parser.parse(text, None) else { return };
+    };
     let root = tree.root_node();
     let bytes = text.as_bytes();
 
-    run_query(&language, root, bytes, "(attribute_item) @a", |n| handle_attr(file, text, n, out));
-    run_query(&language, root, bytes, "(call_expression) @c", |n| handle_call(file, text, n, out));
-    run_query(&language, root, bytes, "(macro_invocation) @m", |n| handle_macro(file, text, n, out));
-    run_query(&language, root, bytes, "(struct_item) @s", |n| handle_struct(file, text, n, out));
-    run_query(&language, root, bytes, "[(string_literal) (raw_string_literal)] @str", |n| {
-        if let Ok(s) = n.utf8_text(bytes) {
-            let inner = strip_rust_string(s);
-            if sql::looks_like_sql(&inner) {
-                sql::push_sql_string_refs(file, "rust", text, n.start_position().row as u32 + 1, &inner, out);
-            }
-        }
+    run_query(&language, root, bytes, "(attribute_item) @a", |n| {
+        handle_attr(file, text, n, out)
     });
-}
-
-fn run_query(language: &tree_sitter::Language, root: Node, bytes: &[u8], src: &str, mut f: impl FnMut(Node)) {
-    use streaming_iterator::StreamingIteratorMut;
-    let Ok(q) = Query::new(language, src) else { return };
-    let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(&q, root, bytes);
-    while let Some(m) = matches.next_mut() {
-        for cap in m.captures() {
-            f(cap.node);
-        }
-    }
-}
-
-fn text_of(node: Node, bytes: &[u8]) -> String {
-    node.utf8_text(bytes).unwrap_or("").to_string()
+    run_query(&language, root, bytes, "(call_expression) @c", |n| {
+        handle_call(file, text, n, out)
+    });
+    run_query(&language, root, bytes, "(macro_invocation) @m", |n| {
+        handle_macro(file, text, n, out)
+    });
+    run_query(&language, root, bytes, "(struct_item) @s", |n| {
+        handle_struct(file, text, n, out)
+    });
+    run_query(
+        &language,
+        root,
+        bytes,
+        "[(string_literal) (raw_string_literal)] @str",
+        |n| {
+            if let Ok(s) = n.utf8_text(bytes) {
+                let inner = strip_rust_string(s);
+                if sql::looks_like_sql(&inner) {
+                    sql::push_sql_string_refs(
+                        file,
+                        "rust",
+                        text,
+                        n.start_position().row as u32 + 1,
+                        &inner,
+                        out,
+                    );
+                }
+            }
+        },
+    );
 }
 
 fn strip_rust_string(s: &str) -> String {
@@ -68,11 +87,16 @@ fn strip_rust_string(s: &str) -> String {
 }
 
 /// `#[get("/api/orders/{id}")]` and friends on handler fns.
-fn handle_attr(file: &str, text: &str, attr_item: Node, out: &mut Vec<ContractNode>) {
+fn handle_attr(file: &str, text: &str, attr_item: tree_sitter::Node, out: &mut Vec<ContractNode>) {
     let bytes = text.as_bytes();
     // attribute_item children: anonymous "#" token, then the `attribute` node
     let mut cur = attr_item.walk();
-    let Some(attr) = attr_item.children(&mut cur).find(|c| c.kind() == "attribute") else { return };
+    let Some(attr) = attr_item
+        .children(&mut cur)
+        .find(|c| c.kind() == "attribute")
+    else {
+        return;
+    };
     let mut acur = attr.walk();
     let name = attr
         .children(&mut acur)
@@ -83,10 +107,14 @@ fn handle_attr(file: &str, text: &str, attr_item: Node, out: &mut Vec<ContractNo
         return;
     }
     let mut acur2 = attr.walk();
-    let Some(tokens) = attr.children(&mut acur2).find(|c| c.kind() == "token_tree") else { return };
+    let Some(tokens) = attr.children(&mut acur2).find(|c| c.kind() == "token_tree") else {
+        return;
+    };
     let tokens_text = text_of(tokens, bytes);
-    let Some(cap) = RE_STRING_IN_TOKENS.captures(&tokens_text) else { return };
-    let path = &cap[1];
+    let Some(cap) = RE_STRING_IN_TOKENS.captures(&tokens_text) else {
+        return;
+    };
+    let path = group(&cap, 1);
     let segs = normalize_route_path(path);
     out.push(ContractNode::new(
         NodeKind::Route,
@@ -100,14 +128,21 @@ fn handle_attr(file: &str, text: &str, attr_item: Node, out: &mut Vec<ContractNo
 }
 
 /// `.route("/path", get(handler))` chains and `std::env::var("KEY")` calls.
-fn handle_call(file: &str, text: &str, call: Node, out: &mut Vec<ContractNode>) {
+fn handle_call(file: &str, text: &str, call: tree_sitter::Node, out: &mut Vec<ContractNode>) {
     let bytes = text.as_bytes();
-    let Some(fn_node) = call.child_by_field_name("function") else { return };
-    let Some(args) = call.child_by_field_name("arguments") else { return };
+    let Some(fn_node) = call.child_by_field_name("function") else {
+        return;
+    };
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return;
+    };
     let ftext = text_of(fn_node, bytes);
 
     if fn_node.kind() == "field_expression" {
-        let field = fn_node.child_by_field_name("field").map(|n| text_of(n, bytes)).unwrap_or_default();
+        let field = fn_node
+            .child_by_field_name("field")
+            .map(|n| text_of(n, bytes))
+            .unwrap_or_default();
         if field == "route" {
             let mut path: Option<String> = None;
             let mut path_line = 0u32;
@@ -138,7 +173,11 @@ fn handle_call(file: &str, text: &str, call: Node, out: &mut Vec<ContractNode>) 
                     NodeKind::Route,
                     "rust",
                     file,
-                    if path_line > 0 { path_line } else { call.start_position().row as u32 + 1 },
+                    if path_line > 0 {
+                        path_line
+                    } else {
+                        call.start_position().row as u32 + 1
+                    },
                     format!("{} /{}", method.to_uppercase(), segs.join("/")),
                     method,
                     path,
@@ -177,9 +216,11 @@ fn handle_call(file: &str, text: &str, call: Node, out: &mut Vec<ContractNode>) 
 
 /// `env!("KEY")` / `option_env!("KEY")` macros, and sqlx `query!` / `query_as!` /
 /// `query_scalar!` / ... raw SQL strings (SqlRef consumers).
-fn handle_macro(file: &str, text: &str, mac: Node, out: &mut Vec<ContractNode>) {
+fn handle_macro(file: &str, text: &str, mac: tree_sitter::Node, out: &mut Vec<ContractNode>) {
     let bytes = text.as_bytes();
-    let Some(name_node) = mac.child(0) else { return };
+    let Some(name_node) = mac.child(0) else {
+        return;
+    };
     let name = text_of(name_node, bytes);
     let last_seg = name.rsplit("::").next().unwrap_or(name.as_str());
     let Some(tokens) = mac.child(1) else { return };
@@ -192,7 +233,7 @@ fn handle_macro(file: &str, text: &str, mac: Node, out: &mut Vec<ContractNode>) 
                 "rust",
                 file,
                 mac.start_position().row as u32 + 1,
-                cap[1].to_string(),
+                group(&cap, 1).to_string(),
                 "env!".to_string(),
                 String::new(),
             ));
@@ -204,11 +245,22 @@ fn handle_macro(file: &str, text: &str, mac: Node, out: &mut Vec<ContractNode>) 
         let inner = RE_RAW_STRING_IN_TOKENS
             .captures(&tokens_text)
             .and_then(|c| c.get(1))
-            .or_else(|| RE_STRING_IN_TOKENS.captures(&tokens_text).and_then(|c| c.get(1)))
+            .or_else(|| {
+                RE_STRING_IN_TOKENS
+                    .captures(&tokens_text)
+                    .and_then(|c| c.get(1))
+            })
             .map(|m| m.as_str());
         if let Some(inner) = inner {
             if sql::looks_like_sql(inner) {
-                sql::push_sql_string_refs(file, "rust", text, mac.start_position().row as u32 + 1, inner, out);
+                sql::push_sql_string_refs(
+                    file,
+                    "rust",
+                    text,
+                    mac.start_position().row as u32 + 1,
+                    inner,
+                    out,
+                );
             }
         }
     }
@@ -216,7 +268,7 @@ fn handle_macro(file: &str, text: &str, mac: Node, out: &mut Vec<ContractNode>) 
 
 /// Serde structs: one struct node + one JsonField producer per field
 /// (wire name honors `#[serde(rename = "...")]`).
-fn handle_struct(file: &str, text: &str, strukt: Node, out: &mut Vec<ContractNode>) {
+fn handle_struct(file: &str, text: &str, strukt: tree_sitter::Node, out: &mut Vec<ContractNode>) {
     let bytes = text.as_bytes();
     // in tree-sitter-rust, attributes are preceding siblings of the item, not children
     let mut has_serde = false;
@@ -234,18 +286,36 @@ fn handle_struct(file: &str, text: &str, strukt: Node, out: &mut Vec<ContractNod
     if !has_serde {
         return;
     }
-    let Some(name_node) = strukt.child_by_field_name("name") else { return };
+    let Some(name_node) = strukt.child_by_field_name("name") else {
+        return;
+    };
     let sname = text_of(name_node, bytes);
     let line = strukt.start_position().row as u32 + 1;
-    out.push(ContractNode::new(NodeKind::JsonField, "rust", file, line, sname.clone(), "struct".to_string(), String::new()));
-    let Some(body) = strukt.child_by_field_name("body") else { return };
+    out.push(ContractNode::new(
+        NodeKind::JsonField,
+        "rust",
+        file,
+        line,
+        sname.clone(),
+        "struct".to_string(),
+        String::new(),
+    ));
+    let Some(body) = strukt.child_by_field_name("body") else {
+        return;
+    };
     let mut cursor = body.walk();
     for child in body.children(&mut cursor) {
         if child.kind() != "field_declaration" {
             continue;
         }
-        let fname = child.child_by_field_name("name").map(|n| text_of(n, bytes)).unwrap_or_default();
-        let fty = child.child_by_field_name("type").map(|n| text_of(n, bytes)).unwrap_or_default();
+        let fname = child
+            .child_by_field_name("name")
+            .map(|n| text_of(n, bytes))
+            .unwrap_or_default();
+        let fty = child
+            .child_by_field_name("type")
+            .map(|n| text_of(n, bytes))
+            .unwrap_or_default();
         // field attributes are preceding siblings of the field_declaration
         let mut rename: Option<String> = None;
         let mut sib = child.prev_sibling();
@@ -254,7 +324,7 @@ fn handle_struct(file: &str, text: &str, strukt: Node, out: &mut Vec<ContractNod
                 break;
             }
             if let Some(cap) = RE_SERDE_RENAME.captures(&text_of(s, bytes)) {
-                rename = Some(cap[1].to_string());
+                rename = Some(group(&cap, 1).to_string());
             }
             sib = s.prev_sibling();
         }

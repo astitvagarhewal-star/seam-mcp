@@ -64,14 +64,62 @@ pub struct ContractNode {
     pub detail: String,
 }
 
+/// Max byte length of a node `name` (identifier / route / key) kept in the IR
+/// and in any MCP payload. Guards against prompt injection via huge identifiers.
+pub const MAX_NAME_BYTES: usize = 256;
+/// Max byte length of a node `shape`.
+pub const MAX_SHAPE_BYTES: usize = 64;
+/// Max byte length of a node `detail` (type / snippet).
+pub const MAX_DETAIL_BYTES: usize = 1024;
+
+/// Strip ASCII control characters (keeping `\n` and `\t`) and truncate to
+/// `max` bytes at a char boundary. Applied to every string that can end up in
+/// an MCP response payload or in SQLite, so untrusted repo files cannot inject
+/// control sequences or unbounded snippets.
+pub fn sanitize_text(s: &str, max: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max));
+    for c in s.chars() {
+        if c.is_control() && c != '\n' && c != '\t' {
+            continue;
+        }
+        if out.len() + c.len_utf8() > max {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
 impl ContractNode {
-    pub fn new(kind: NodeKind, lang: &str, file: &str, line: u32, name: String, shape: String, detail: String) -> Self {
+    pub fn new(
+        kind: NodeKind,
+        lang: &str,
+        file: &str,
+        line: u32,
+        name: String,
+        shape: String,
+        detail: String,
+    ) -> Self {
+        let name = sanitize_text(&name, MAX_NAME_BYTES);
         let id = format!("{}:{}:{}:{}", kind.as_str(), file, line, name);
-        ContractNode { id, kind, lang: lang.to_string(), file: file.to_string(), line, name, shape, detail }
+        ContractNode {
+            id,
+            kind,
+            lang: sanitize_text(lang, MAX_SHAPE_BYTES),
+            file: sanitize_text(file, MAX_NAME_BYTES),
+            line,
+            name,
+            shape: sanitize_text(&shape, MAX_SHAPE_BYTES),
+            detail: sanitize_text(&detail, MAX_DETAIL_BYTES),
+        }
     }
 
     pub fn node_ref(&self) -> NodeRef {
-        NodeRef { file: self.file.clone(), line: self.line, name: self.name.clone() }
+        NodeRef {
+            file: self.file.clone(),
+            line: self.line,
+            name: self.name.clone(),
+        }
     }
 }
 
@@ -137,7 +185,12 @@ pub fn normalize_route_path(path: &str) -> Vec<String> {
         .map(|s| s.trim().trim_matches(|c| c == '"' || c == '\'' || c == '`'))
         .filter(|s| !s.is_empty())
         .map(|s| {
-            if s.starts_with('{') || s.starts_with('$') || s.starts_with(':') || s.starts_with('<') || s == "*" {
+            if s.starts_with('{')
+                || s.starts_with('$')
+                || s.starts_with(':')
+                || s.starts_with('<')
+                || s == "*"
+            {
                 "*".to_string()
             } else {
                 s.to_string()
@@ -148,5 +201,202 @@ pub fn normalize_route_path(path: &str) -> Vec<String> {
 
 pub fn route_path_matches(producer: &[String], consumer: &[String]) -> bool {
     producer.len() == consumer.len()
-        && producer.iter().zip(consumer.iter()).all(|(a, b)| a == "*" || b == "*" || a == b)
+        && producer
+            .iter()
+            .zip(consumer.iter())
+            .all(|(a, b)| a == "*" || b == "*" || a == b)
+}
+
+/// Cross-language canonical wire type. Extraction normalizes every language's
+/// spelling of primitives, arrays, maps, and nullability/optionality
+/// (`Option<T>`, `T | null`, `T | undefined`, SQL `NULL`, Go `*T`) into one of
+/// these variants, so the diff engine compares canonical IR nodes — never
+/// language-specific strings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CanonicalType {
+    Null,
+    Boolean,
+    Number,
+    String,
+    Array,
+    Object,
+    Unknown,
+}
+
+impl CanonicalType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CanonicalType::Null => "null",
+            CanonicalType::Boolean => "boolean",
+            CanonicalType::Number => "number",
+            CanonicalType::String => "string",
+            CanonicalType::Array => "array",
+            CanonicalType::Object => "object",
+            CanonicalType::Unknown => "unknown",
+        }
+    }
+
+    /// Normalize a raw per-language type annotation into the canonical type.
+    pub fn from_lang(lang: &str, raw: &str) -> CanonicalType {
+        match lang {
+            "rust" => CanonicalType::from_rust(raw),
+            "python" => CanonicalType::from_python(raw),
+            "go" => CanonicalType::from_go(raw),
+            "sql" | "prisma" => CanonicalType::from_sql(raw),
+            _ => CanonicalType::from_ts(raw),
+        }
+    }
+
+    /// Rust: unwrap `Option<...>` (nested), strip `&`; `Vec<_>`/`[_]`/`HashSet`/
+    /// `BTreeSet` → array; `HashMap`/`BTreeMap` → object; primitives → scalar.
+    pub fn from_rust(ty: &str) -> CanonicalType {
+        let mut t = ty.trim().trim_start_matches('&').trim();
+        loop {
+            if let Some(inner) = t.strip_prefix("Option<").and_then(|x| x.strip_suffix('>')) {
+                t = inner.trim();
+            } else if let Some(inner) = t.strip_prefix("Box<").and_then(|x| x.strip_suffix('>')) {
+                t = inner.trim();
+            } else {
+                break;
+            }
+        }
+        if t.starts_with("Vec<")
+            || t.starts_with('[')
+            || t.starts_with("HashSet<")
+            || t.starts_with("BTreeSet<")
+        {
+            return CanonicalType::Array;
+        }
+        if t.starts_with("HashMap<") || t.starts_with("BTreeMap<") {
+            return CanonicalType::Object;
+        }
+        match t {
+            "String" | "str" | "CString" | "CStr" | "Box<str>" => CanonicalType::String,
+            "bool" => CanonicalType::Boolean,
+            "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64"
+            | "u128" | "usize" | "f32" | "f64" => CanonicalType::Number,
+            "()" | "None" | "Option" => CanonicalType::Null,
+            _ => CanonicalType::Unknown,
+        }
+    }
+
+    /// TypeScript/JS: unions split on `|`; `null`/`undefined`/`void` members are
+    /// dropped (optionality is not a wire type); `T[]`/`Array<T>` → array.
+    pub fn from_ts(ty: &str) -> CanonicalType {
+        let base = ty
+            .split('|')
+            .map(|p| p.trim())
+            .find(|p| !p.is_empty() && *p != "null" && *p != "undefined" && *p != "void");
+        let Some(base) = base else {
+            return CanonicalType::Null;
+        };
+        let base = base.trim_start_matches('(').trim_end_matches(')').trim();
+        if base.ends_with("[]") || base.starts_with("Array<") {
+            return CanonicalType::Array;
+        }
+        if base.starts_with("Record<") || base.starts_with("record<") {
+            return CanonicalType::Object;
+        }
+        match base {
+            "string" => CanonicalType::String,
+            "number" | "bigint" => CanonicalType::Number,
+            "boolean" => CanonicalType::Boolean,
+            "object" | "Record" => CanonicalType::Object,
+            "null" => CanonicalType::Null,
+            _ => CanonicalType::Unknown,
+        }
+    }
+
+    /// Python: `Optional[X]` / `X | None` → X; list/tuple/set/Sequence → array;
+    /// dict/Mapping → object; str/int/float/bool → scalar.
+    pub fn from_python(ty: &str) -> CanonicalType {
+        let mut t = ty.trim();
+        if let Some(inner) = t
+            .strip_prefix("Optional[")
+            .and_then(|x| x.strip_suffix(']'))
+        {
+            t = inner.trim();
+        }
+        // union: drop None members
+        if t.contains('|') {
+            if let Some(first) = t
+                .split('|')
+                .map(|p| p.trim())
+                .find(|p| *p != "None" && !p.is_empty())
+            {
+                t = first;
+            } else {
+                return CanonicalType::Null;
+            }
+        }
+        const LISTY: [&str; 8] = [
+            "list", "List", "tuple", "Tuple", "set", "Set", "Sequence", "Iterable",
+        ];
+        const DICTY: [&str; 3] = ["dict", "Dict", "Mapping"];
+        if LISTY.iter().any(|p| t.starts_with(p)) || t.ends_with("[]") {
+            return CanonicalType::Array;
+        }
+        if DICTY.iter().any(|p| t.starts_with(p)) {
+            return CanonicalType::Object;
+        }
+        match t.split('[').next().unwrap_or(t).trim() {
+            "str" => CanonicalType::String,
+            "bool" => CanonicalType::Boolean,
+            "int" | "float" | "Decimal" | "complex" => CanonicalType::Number,
+            "None" => CanonicalType::Null,
+            _ => CanonicalType::Unknown,
+        }
+    }
+
+    /// Go: strip pointer `*T`; `[]T` → array; `map[k]v` → object; primitives.
+    pub fn from_go(ty: &str) -> CanonicalType {
+        let t = ty.trim().trim_start_matches('*').trim();
+        if t.starts_with("[]") {
+            return CanonicalType::Array;
+        }
+        if t.starts_with("map[") {
+            return CanonicalType::Object;
+        }
+        match t {
+            "string" => CanonicalType::String,
+            "bool" => CanonicalType::Boolean,
+            "int" | "int8" | "int16" | "int32" | "int64" | "uint" | "uint8" | "uint16"
+            | "uint32" | "uint64" | "uintptr" | "float32" | "float64" | "byte" | "rune" | "any" => {
+                CanonicalType::Number
+            }
+            "nil" => CanonicalType::Null,
+            _ => CanonicalType::Unknown,
+        }
+    }
+
+    /// SQL DDL / Prisma column types: first token decides; `NULL` → null.
+    pub fn from_sql(ty: &str) -> CanonicalType {
+        // strip quoting, a `(...)` size/precision suffix, and Prisma's optional
+        // `?` suffix before matching
+        let first = ty
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_matches('"')
+            .trim_end_matches('?')
+            .split('(')
+            .next()
+            .unwrap_or("")
+            .to_lowercase();
+        match first.as_str() {
+            "null" => CanonicalType::Null,
+            "bool" | "boolean" => CanonicalType::Boolean,
+            "int" | "integer" | "bigint" | "smallint" | "tinyint" | "serial" | "bigserial"
+            | "real" | "float" | "double" | "numeric" | "decimal" | "money" => {
+                CanonicalType::Number
+            }
+            "text" | "varchar" | "char" | "character" | "string" | "uuid" | "citext" => {
+                CanonicalType::String
+            }
+            "json" | "jsonb" => CanonicalType::Object,
+            _ if first.ends_with("[]") => CanonicalType::Array,
+            _ => CanonicalType::Unknown,
+        }
+    }
 }
