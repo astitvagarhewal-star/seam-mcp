@@ -157,9 +157,7 @@ fn check_fields(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
     let shared_type_interfaces: HashSet<String> = nodes
         .iter()
         .filter(|n| {
-            n.kind == NodeKind::JsonField
-                && !n.name.contains('.')
-                && is_shared_type_file(&n.file)
+            n.kind == NodeKind::JsonField && !n.name.contains('.') && is_shared_type_file(&n.file)
         })
         .map(|n| n.name.clone())
         .collect();
@@ -240,17 +238,19 @@ fn check_fields(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
             None => {
                 // No match in backend struct or Prisma - report error
                 // Use backend struct as producer ref if available, else first Prisma column for table
-                let producer_ref = backend_struct
-                    .map(|s| s.node_ref())
-                    .or_else(|| {
-                        prisma_columns.iter().find(|pc| {
+                let producer_ref = backend_struct.map(|s| s.node_ref()).or_else(|| {
+                    prisma_columns
+                        .iter()
+                        .find(|pc| {
                             let Some((table, _)) = pc.name.split_once('.') else {
                                 return false;
                             };
                             let table_singular = table.trim_end_matches('s');
-                            sname.eq_ignore_ascii_case(table_singular) || sname.eq_ignore_ascii_case(table)
-                        }).map(|pc| pc.node_ref())
-                    });
+                            sname.eq_ignore_ascii_case(table_singular)
+                                || sname.eq_ignore_ascii_case(table)
+                        })
+                        .map(|pc| pc.node_ref())
+                });
                 out.push(Mismatch {
                     kind: MismatchKind::FieldRemoved,
                     severity: Severity::Error,
@@ -290,17 +290,13 @@ fn check_shared_types(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
     let shared_structs: Vec<&ContractNode> = nodes
         .iter()
         .filter(|n| {
-            n.kind == NodeKind::JsonField
-                && !n.name.contains('.')
-                && is_shared_type_file(&n.file)
+            n.kind == NodeKind::JsonField && !n.name.contains('.') && is_shared_type_file(&n.file)
         })
         .collect();
     let shared_fields: Vec<&ContractNode> = nodes
         .iter()
         .filter(|n| {
-            n.kind == NodeKind::JsonField
-                && n.name.contains('.')
-                && is_shared_type_file(&n.file)
+            n.kind == NodeKind::JsonField && n.name.contains('.') && is_shared_type_file(&n.file)
         })
         .collect();
 
@@ -367,21 +363,28 @@ fn check_shared_types(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
         let backend_match = producer_fields_by_struct.get(struct_name);
         // Find matching frontend interface (by name or heuristic)
         let frontend_match = consumer_fields_by_iface.get(struct_name).or_else(|| {
-            consumer_fields_by_iface.keys().find(|k| {
-                let k_lower = k.to_lowercase();
-                let s_lower = struct_name.to_lowercase();
-                k_lower == s_lower
-                    || k_lower.strip_suffix("response").unwrap_or(&k_lower) == s_lower
-                    || s_lower.strip_suffix("response").unwrap_or(&s_lower) == k_lower
-            }).and_then(|k| consumer_fields_by_iface.get(k))
+            consumer_fields_by_iface
+                .keys()
+                .find(|k| {
+                    let k_lower = k.to_lowercase();
+                    let s_lower = struct_name.to_lowercase();
+                    k_lower == s_lower
+                        || k_lower.strip_suffix("response").unwrap_or(&k_lower) == s_lower
+                        || s_lower.strip_suffix("response").unwrap_or(&s_lower) == k_lower
+                })
+                .and_then(|k| consumer_fields_by_iface.get(k))
         });
 
         // Validate backend against shared type
         if let Some(producer_fields_for_struct) = backend_match {
             for sf in shared_fields_for_struct {
-                let Some((_, sf_field)) = sf.name.split_once('.') else { continue; };
+                let Some((_, sf_field)) = sf.name.split_once('.') else {
+                    continue;
+                };
                 let producer_match = producer_fields_for_struct.iter().find(|pf| {
-                    let Some((_, pf_field)) = pf.name.split_once('.') else { return false; };
+                    let Some((_, pf_field)) = pf.name.split_once('.') else {
+                        return false;
+                    };
                     field_names_match(pf_field, sf_field)
                 });
 
@@ -418,9 +421,13 @@ fn check_shared_types(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
         // Validate frontend against shared type
         if let Some(consumer_fields_for_iface) = frontend_match {
             for sf in shared_fields_for_struct {
-                let Some((_, sf_field)) = sf.name.split_once('.') else { continue; };
+                let Some((_, sf_field)) = sf.name.split_once('.') else {
+                    continue;
+                };
                 let consumer_match = consumer_fields_for_iface.iter().find(|cf| {
-                    let Some((_, cf_field)) = cf.name.split_once('.') else { return false; };
+                    let Some((_, cf_field)) = cf.name.split_once('.') else {
+                        return false;
+                    };
                     field_names_match(cf_field, sf_field)
                 });
 
@@ -667,14 +674,18 @@ fn check_response_shapes(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
             } else {
                 // Type check
                 let a = CanonicalType::from_lang(&pf.lang, &pf.detail);
-                let b = CanonicalType::from_lang(&consumer_match.unwrap().lang, &consumer_match.unwrap().detail);
+                let b = CanonicalType::from_lang(
+                    &consumer_match.unwrap().lang,
+                    &consumer_match.unwrap().detail,
+                );
                 if a != CanonicalType::Unknown && b != CanonicalType::Unknown && a != b {
                     out.push(Mismatch {
                         kind: MismatchKind::TypeMismatch,
                         severity: Severity::Warning,
                         message: format!(
                             "`{struct_name}.{pf_field}` type drift: backend `{}` vs frontend `{}`",
-                            pf.detail, consumer_match.unwrap().detail
+                            pf.detail,
+                            consumer_match.unwrap().detail
                         ),
                         producer: Some(pf.node_ref()),
                         consumer: Some(consumer_match.unwrap().node_ref()),
@@ -754,7 +765,8 @@ fn field_names_match(producer_field: &str, consumer_field: &str) -> bool {
         return true;
     }
     // Try snake_case <-> camelCase conversion
-    snake_to_camel(producer_field) == consumer_field || camel_to_snake(consumer_field) == producer_field
+    snake_to_camel(producer_field) == consumer_field
+        || camel_to_snake(consumer_field) == producer_field
 }
 
 // ---------- trace_seam ----------

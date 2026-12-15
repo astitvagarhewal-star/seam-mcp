@@ -214,7 +214,9 @@ fn extract_inner_response_type(ret_text: &str) -> String {
         return extract_inner_response_type(t);
     }
     // Plain type
-    if t.chars().all(|c| c.is_alphanumeric() || c == '_' || c == ':') {
+    if t.chars()
+        .all(|c| c.is_alphanumeric() || c == '_' || c == ':')
+    {
         return t.to_string();
     }
     String::new()

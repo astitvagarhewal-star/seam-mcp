@@ -794,22 +794,60 @@ fn response_shape_drift_detection() {
     use seam_core::diff;
     use seam_core::ir::{ContractNode, MismatchKind, NodeKind};
     let node = |lang: &str, kind: NodeKind, name: &str, shape: &str, detail: &str| {
-        ContractNode::new(kind, lang, "f", 1, name.to_string(), shape.to_string(), detail.to_string())
+        ContractNode::new(
+            kind,
+            lang,
+            "f",
+            1,
+            name.to_string(),
+            shape.to_string(),
+            detail.to_string(),
+        )
     };
     // Backend: route GET /api/orders/* returns OrderResponse { id, total_amount }
     // Frontend: interface OrderResponse { id: number, totalAmount: number }
     // This should match (snake_case <-> camelCase) and not report drift
     let matching = vec![
         // ResponseShape linking route to struct
-        node("rust", NodeKind::ResponseShape, "GET /api/orders/*.OrderResponse", "struct", "Json<OrderResponse>"),
+        node(
+            "rust",
+            NodeKind::ResponseShape,
+            "GET /api/orders/*.OrderResponse",
+            "struct",
+            "Json<OrderResponse>",
+        ),
         // Backend struct fields (from handle_struct)
         node("rust", NodeKind::JsonField, "OrderResponse", "struct", ""),
-        node("rust", NodeKind::JsonField, "OrderResponse.id", "OrderResponse", "u64"),
-        node("rust", NodeKind::JsonField, "OrderResponse.total_amount", "OrderResponse", "f64"),
+        node(
+            "rust",
+            NodeKind::JsonField,
+            "OrderResponse.id",
+            "OrderResponse",
+            "u64",
+        ),
+        node(
+            "rust",
+            NodeKind::JsonField,
+            "OrderResponse.total_amount",
+            "OrderResponse",
+            "f64",
+        ),
         // Frontend interface fields
         node("ts", NodeKind::JsonField, "OrderResponse", "interface", ""),
-        node("ts", NodeKind::JsonField, "OrderResponse.id", "OrderResponse", "number"),
-        node("ts", NodeKind::JsonField, "OrderResponse.totalAmount", "OrderResponse", "number"),
+        node(
+            "ts",
+            NodeKind::JsonField,
+            "OrderResponse.id",
+            "OrderResponse",
+            "number",
+        ),
+        node(
+            "ts",
+            NodeKind::JsonField,
+            "OrderResponse.totalAmount",
+            "OrderResponse",
+            "number",
+        ),
     ];
     let mm = diff::verify(&matching);
     assert!(
@@ -822,49 +860,144 @@ fn response_shape_drift_detection() {
 
     // Backend has extra field not in frontend
     let backend_extra = vec![
-        node("rust", NodeKind::ResponseShape, "GET /api/orders/*.OrderResponse", "struct", "Json<OrderResponse>"),
+        node(
+            "rust",
+            NodeKind::ResponseShape,
+            "GET /api/orders/*.OrderResponse",
+            "struct",
+            "Json<OrderResponse>",
+        ),
         node("rust", NodeKind::JsonField, "OrderResponse", "struct", ""),
-        node("rust", NodeKind::JsonField, "OrderResponse.id", "OrderResponse", "u64"),
-        node("rust", NodeKind::JsonField, "OrderResponse.total_amount", "OrderResponse", "f64"),
-        node("rust", NodeKind::JsonField, "OrderResponse.internal_note", "OrderResponse", "String"),
+        node(
+            "rust",
+            NodeKind::JsonField,
+            "OrderResponse.id",
+            "OrderResponse",
+            "u64",
+        ),
+        node(
+            "rust",
+            NodeKind::JsonField,
+            "OrderResponse.total_amount",
+            "OrderResponse",
+            "f64",
+        ),
+        node(
+            "rust",
+            NodeKind::JsonField,
+            "OrderResponse.internal_note",
+            "OrderResponse",
+            "String",
+        ),
         node("ts", NodeKind::JsonField, "OrderResponse", "interface", ""),
-        node("ts", NodeKind::JsonField, "OrderResponse.id", "OrderResponse", "number"),
-        node("ts", NodeKind::JsonField, "OrderResponse.totalAmount", "OrderResponse", "number"),
+        node(
+            "ts",
+            NodeKind::JsonField,
+            "OrderResponse.id",
+            "OrderResponse",
+            "number",
+        ),
+        node(
+            "ts",
+            NodeKind::JsonField,
+            "OrderResponse.totalAmount",
+            "OrderResponse",
+            "number",
+        ),
     ];
     let mm = diff::verify(&backend_extra);
     assert!(
-        mm.iter().any(|m| m.kind == MismatchKind::FieldRemoved && m.message.contains("internal_note") && m.severity == Severity::Error),
+        mm.iter().any(|m| m.kind == MismatchKind::FieldRemoved
+            && m.message.contains("internal_note")
+            && m.severity == Severity::Error),
         "backend extra field should be ERROR; got: {mm:?}"
     );
 
     // Frontend has extra field not in backend (computed field)
     let frontend_extra = vec![
-        node("rust", NodeKind::ResponseShape, "GET /api/orders/*.OrderResponse", "struct", "Json<OrderResponse>"),
+        node(
+            "rust",
+            NodeKind::ResponseShape,
+            "GET /api/orders/*.OrderResponse",
+            "struct",
+            "Json<OrderResponse>",
+        ),
         node("rust", NodeKind::JsonField, "OrderResponse", "struct", ""),
-        node("rust", NodeKind::JsonField, "OrderResponse.id", "OrderResponse", "u64"),
-        node("rust", NodeKind::JsonField, "OrderResponse.total_amount", "OrderResponse", "f64"),
+        node(
+            "rust",
+            NodeKind::JsonField,
+            "OrderResponse.id",
+            "OrderResponse",
+            "u64",
+        ),
+        node(
+            "rust",
+            NodeKind::JsonField,
+            "OrderResponse.total_amount",
+            "OrderResponse",
+            "f64",
+        ),
         node("ts", NodeKind::JsonField, "OrderResponse", "interface", ""),
-        node("ts", NodeKind::JsonField, "OrderResponse.id", "OrderResponse", "number"),
-        node("ts", NodeKind::JsonField, "OrderResponse.totalAmount", "OrderResponse", "number"),
-        node("ts", NodeKind::JsonField, "OrderResponse.displayTotal", "OrderResponse", "string"),
+        node(
+            "ts",
+            NodeKind::JsonField,
+            "OrderResponse.id",
+            "OrderResponse",
+            "number",
+        ),
+        node(
+            "ts",
+            NodeKind::JsonField,
+            "OrderResponse.totalAmount",
+            "OrderResponse",
+            "number",
+        ),
+        node(
+            "ts",
+            NodeKind::JsonField,
+            "OrderResponse.displayTotal",
+            "OrderResponse",
+            "string",
+        ),
     ];
     let mm = diff::verify(&frontend_extra);
     assert!(
-        mm.iter().any(|m| m.kind == MismatchKind::FieldRemoved && m.message.contains("displayTotal") && m.severity == Severity::Warning),
+        mm.iter().any(|m| m.kind == MismatchKind::FieldRemoved
+            && m.message.contains("displayTotal")
+            && m.severity == Severity::Warning),
         "frontend extra field should be WARNING; got: {mm:?}"
     );
 
     // Type mismatch: backend f64 vs frontend string
     let type_mismatch = vec![
-        node("rust", NodeKind::ResponseShape, "GET /api/orders/*.OrderResponse", "struct", "Json<OrderResponse>"),
+        node(
+            "rust",
+            NodeKind::ResponseShape,
+            "GET /api/orders/*.OrderResponse",
+            "struct",
+            "Json<OrderResponse>",
+        ),
         node("rust", NodeKind::JsonField, "OrderResponse", "struct", ""),
-        node("rust", NodeKind::JsonField, "OrderResponse.total_amount", "OrderResponse", "f64"),
+        node(
+            "rust",
+            NodeKind::JsonField,
+            "OrderResponse.total_amount",
+            "OrderResponse",
+            "f64",
+        ),
         node("ts", NodeKind::JsonField, "OrderResponse", "interface", ""),
-        node("ts", NodeKind::JsonField, "OrderResponse.totalAmount", "OrderResponse", "string"),
+        node(
+            "ts",
+            NodeKind::JsonField,
+            "OrderResponse.totalAmount",
+            "OrderResponse",
+            "string",
+        ),
     ];
     let mm = diff::verify(&type_mismatch);
     assert!(
-        mm.iter().any(|m| m.kind == MismatchKind::TypeMismatch && m.message.contains("total_amount")),
+        mm.iter()
+            .any(|m| m.kind == MismatchKind::TypeMismatch && m.message.contains("total_amount")),
         "type mismatch should be detected; got: {mm:?}"
     );
 }
@@ -919,15 +1052,31 @@ fn shared_type_validation_three_way() {
         // Shared type
         shared_node("ts", NodeKind::JsonField, "Order", "interface", ""),
         shared_node("ts", NodeKind::JsonField, "Order.id", "Order", "number"),
-        shared_node("ts", NodeKind::JsonField, "Order.totalAmount", "Order", "number"),
+        shared_node(
+            "ts",
+            NodeKind::JsonField,
+            "Order.totalAmount",
+            "Order",
+            "number",
+        ),
         // Backend producer
         backend_node(NodeKind::JsonField, "Order", "struct", ""),
         backend_node(NodeKind::JsonField, "Order.id", "Order", "u64"),
         backend_node(NodeKind::JsonField, "Order.total_amount", "Order", "f64"),
         // Frontend consumer (different interface name)
         frontend_node(NodeKind::JsonField, "OrderResponse", "interface", ""),
-        frontend_node(NodeKind::JsonField, "OrderResponse.id", "OrderResponse", "number"),
-        frontend_node(NodeKind::JsonField, "OrderResponse.totalAmount", "OrderResponse", "number"),
+        frontend_node(
+            NodeKind::JsonField,
+            "OrderResponse.id",
+            "OrderResponse",
+            "number",
+        ),
+        frontend_node(
+            NodeKind::JsonField,
+            "OrderResponse.totalAmount",
+            "OrderResponse",
+            "number",
+        ),
     ];
     let mm = diff::verify(&all_matching);
     // Should have no FieldRemoved or TypeMismatch for id/totalAmount
@@ -943,20 +1092,44 @@ fn shared_type_validation_three_way() {
     let backend_missing = vec![
         shared_node("ts", NodeKind::JsonField, "Order", "interface", ""),
         shared_node("ts", NodeKind::JsonField, "Order.id", "Order", "number"),
-        shared_node("ts", NodeKind::JsonField, "Order.totalAmount", "Order", "number"),
+        shared_node(
+            "ts",
+            NodeKind::JsonField,
+            "Order.totalAmount",
+            "Order",
+            "number",
+        ),
         shared_node("ts", NodeKind::JsonField, "Order.status", "Order", "string"), // shared has status
         backend_node(NodeKind::JsonField, "Order", "struct", ""),
         backend_node(NodeKind::JsonField, "Order.id", "Order", "u64"),
         // backend missing total_amount and status
         frontend_node(NodeKind::JsonField, "OrderResponse", "interface", ""),
-        frontend_node(NodeKind::JsonField, "OrderResponse.id", "OrderResponse", "number"),
-        frontend_node(NodeKind::JsonField, "OrderResponse.totalAmount", "OrderResponse", "number"),
-        frontend_node(NodeKind::JsonField, "OrderResponse.status", "OrderResponse", "string"),
+        frontend_node(
+            NodeKind::JsonField,
+            "OrderResponse.id",
+            "OrderResponse",
+            "number",
+        ),
+        frontend_node(
+            NodeKind::JsonField,
+            "OrderResponse.totalAmount",
+            "OrderResponse",
+            "number",
+        ),
+        frontend_node(
+            NodeKind::JsonField,
+            "OrderResponse.status",
+            "OrderResponse",
+            "string",
+        ),
     ];
     let mm = diff::verify(&backend_missing);
     // Should report FieldRemoved ERROR for total_amount and status missing in backend
     assert!(
-        mm.iter().any(|m| m.kind == MismatchKind::FieldRemoved && m.severity == Severity::Error && m.message.contains("totalAmount") && m.message.contains("backend")),
+        mm.iter().any(|m| m.kind == MismatchKind::FieldRemoved
+            && m.severity == Severity::Error
+            && m.message.contains("totalAmount")
+            && m.message.contains("backend")),
         "backend missing shared field should be ERROR; got: {mm:?}"
     );
 
@@ -964,48 +1137,90 @@ fn shared_type_validation_three_way() {
     let frontend_missing = vec![
         shared_node("ts", NodeKind::JsonField, "Order", "interface", ""),
         shared_node("ts", NodeKind::JsonField, "Order.id", "Order", "number"),
-        shared_node("ts", NodeKind::JsonField, "Order.totalAmount", "Order", "number"),
+        shared_node(
+            "ts",
+            NodeKind::JsonField,
+            "Order.totalAmount",
+            "Order",
+            "number",
+        ),
         backend_node(NodeKind::JsonField, "Order", "struct", ""),
         backend_node(NodeKind::JsonField, "Order.id", "Order", "u64"),
         backend_node(NodeKind::JsonField, "Order.total_amount", "Order", "f64"),
         frontend_node(NodeKind::JsonField, "OrderResponse", "interface", ""),
-        frontend_node(NodeKind::JsonField, "OrderResponse.id", "OrderResponse", "number"),
+        frontend_node(
+            NodeKind::JsonField,
+            "OrderResponse.id",
+            "OrderResponse",
+            "number",
+        ),
         // frontend missing totalAmount
     ];
     let mm = diff::verify(&frontend_missing);
     // Should report FieldRemoved ERROR for totalAmount missing in frontend
     assert!(
-        mm.iter().any(|m| m.kind == MismatchKind::FieldRemoved && m.severity == Severity::Error && m.message.contains("totalAmount") && m.message.contains("frontend")),
+        mm.iter().any(|m| m.kind == MismatchKind::FieldRemoved
+            && m.severity == Severity::Error
+            && m.message.contains("totalAmount")
+            && m.message.contains("frontend")),
         "frontend missing shared field should be ERROR; got: {mm:?}"
     );
 
     // Type mismatch between shared and backend
     let type_mismatch_backend = vec![
         shared_node("ts", NodeKind::JsonField, "Order", "interface", ""),
-        shared_node("ts", NodeKind::JsonField, "Order.totalAmount", "Order", "number"),
+        shared_node(
+            "ts",
+            NodeKind::JsonField,
+            "Order.totalAmount",
+            "Order",
+            "number",
+        ),
         backend_node(NodeKind::JsonField, "Order", "struct", ""),
         backend_node(NodeKind::JsonField, "Order.total_amount", "Order", "String"), // String vs number
         frontend_node(NodeKind::JsonField, "OrderResponse", "interface", ""),
-        frontend_node(NodeKind::JsonField, "OrderResponse.totalAmount", "OrderResponse", "number"),
+        frontend_node(
+            NodeKind::JsonField,
+            "OrderResponse.totalAmount",
+            "OrderResponse",
+            "number",
+        ),
     ];
     let mm = diff::verify(&type_mismatch_backend);
     assert!(
-        mm.iter().any(|m| m.kind == MismatchKind::TypeMismatch && m.message.contains("totalAmount") && m.message.contains("shared") && m.message.contains("backend")),
+        mm.iter().any(|m| m.kind == MismatchKind::TypeMismatch
+            && m.message.contains("totalAmount")
+            && m.message.contains("shared")
+            && m.message.contains("backend")),
         "shared vs backend type mismatch should be WARNING; got: {mm:?}"
     );
 
     // Type mismatch between shared and frontend
     let type_mismatch_frontend = vec![
         shared_node("ts", NodeKind::JsonField, "Order", "interface", ""),
-        shared_node("ts", NodeKind::JsonField, "Order.totalAmount", "Order", "number"),
+        shared_node(
+            "ts",
+            NodeKind::JsonField,
+            "Order.totalAmount",
+            "Order",
+            "number",
+        ),
         backend_node(NodeKind::JsonField, "Order", "struct", ""),
         backend_node(NodeKind::JsonField, "Order.total_amount", "Order", "f64"),
         frontend_node(NodeKind::JsonField, "OrderResponse", "interface", ""),
-        frontend_node(NodeKind::JsonField, "OrderResponse.totalAmount", "OrderResponse", "string"), // string vs number
+        frontend_node(
+            NodeKind::JsonField,
+            "OrderResponse.totalAmount",
+            "OrderResponse",
+            "string",
+        ), // string vs number
     ];
     let mm = diff::verify(&type_mismatch_frontend);
     assert!(
-        mm.iter().any(|m| m.kind == MismatchKind::TypeMismatch && m.message.contains("totalAmount") && m.message.contains("shared") && m.message.contains("frontend")),
+        mm.iter().any(|m| m.kind == MismatchKind::TypeMismatch
+            && m.message.contains("totalAmount")
+            && m.message.contains("shared")
+            && m.message.contains("frontend")),
         "shared vs frontend type mismatch should be WARNING; got: {mm:?}"
     );
 }

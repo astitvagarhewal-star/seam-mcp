@@ -51,7 +51,10 @@ impl NodeKind {
     }
 
     pub fn is_producer(&self) -> bool {
-        matches!(self, NodeKind::Route | NodeKind::Column | NodeKind::EnvKey | NodeKind::ResponseShape)
+        matches!(
+            self,
+            NodeKind::Route | NodeKind::Column | NodeKind::EnvKey | NodeKind::ResponseShape
+        )
     }
 }
 
