@@ -1,4 +1,5 @@
 [package]
+readme = "../../README.md"
 name = "seam-mcp"
 description = "Single-binary MCP server + Claude Code plugin detecting cross-boundary wire-contract drift"
 edition.workspace = true
@@ -11,7 +12,7 @@ name = "seam-mcp"
 path = "src/main.rs"
 
 [dependencies]
-seam-core = { path = "../seam-core" }
+seam-core = { package = "seam-mcp-core", path = "../seam-core", version = "0.1.0" }
 rmcp.workspace = true
 rmcp-macros.workspace = true
 schemars.workspace = true

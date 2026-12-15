@@ -1,5 +1,5 @@
 [package]
-name = "seam-core"
+name = "seam-mcp-core"
 description = "Normalized contract IR, tree-sitter extractors, SQLite graph cache, and seam diff engine for seam-mcp"
 edition.workspace = true
 version.workspace = true
@@ -21,3 +21,7 @@ streaming-iterator.workspace = true
 regex.workspace = true
 tree-sitter-python = "0.25.0"
 tree-sitter-go = "0.25.0"
+
+[lib]
+name = "seam_core"
+path = "src/lib.rs"
