@@ -59,14 +59,29 @@ impl Store {
         let dir = root.join(".seam");
         std::fs::create_dir_all(&dir).map_err(|e| SeamError::io(dir.display().to_string(), e))?;
         let db = dir.join("seam.db");
-        let conn = Connection::open(&db)?;
         // The index holds only contract metadata (never .env values), but keep
-        // it owner-only anyway: .seam dir 0700, db file 0600 (unix).
+        // it owner-only anyway (unix): .seam dir 0700, db file created 0600.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| SeamError::io(dir.display().to_string(), e))?;
+            // create with mode 0600 so the file is never briefly world-readable
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false) // never clobber an existing index
+                .mode(0o600)
+                .open(&db)
+                .map_err(|e| SeamError::io(db.display().to_string(), e))?;
+        }
+        let conn = Connection::open(&db)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-            let _ = std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600));
+            // tighten a pre-existing db file that may have a looser mode
+            std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| SeamError::io(db.display().to_string(), e))?;
         }
         // busy_timeout FIRST: switching journal_mode takes a lock and must be
         // able to wait for a concurrent connection instead of failing instantly
