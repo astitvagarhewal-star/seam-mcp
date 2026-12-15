@@ -1,56 +1,135 @@
-# PLAN.md — 30-day iterative roadmap for seam-mcp
+# Architecture
 
-One commit per day (minimum). Phase 1 (Days 1–10) ships a working end-to-end v1.
+seam-mcp detects cross-boundary wire-contract drift (API ↔ frontend, schema ↔ SQL,
+env ↔ code) across full-stack repos in milliseconds, right inside the coding
+agent's loop. This document is the architectural reference: how the workspace is
+laid out, how data flows end to end, and the invariants the design must never
+violate.
 
-## Status — 2026-12-15: ALL PHASES COMPLETE ✅ — v0.1.0 shipped AND LIVE on GitHub (commit `f375cf9` on `main`, tag `v0.1.0`, release with binary asset — see CHANGELOG.md)
+## Workspace layout
 
-Days 1–10 are implemented and green: `cargo test --workspace` 11/11 passing; the 4 seeded
-bugs in `examples/broken-fullstack/` are caught with exact `file:line` on both sides
-(`FIELD_REMOVED`, `MISSING_ENDPOINT`, `MISSING_ENV_KEY`, `SCHEMA_COLUMN_DRIFT` + `ORPHAN_ENV_VAR`
-warnings); `hook-post-edit` prints a <10-line warning on a breaking edit and empty stdout when
-clean; MCP stdio `tools/list` + `tools/call` smoke-tested for all 4 tools.
+```
+seam-mcp/
+├── Cargo.toml                  # workspace: members = crates/seam-core, crates/seam-mcp
+├── .mcp.json                   # MCP server config: runs the `seam-mcp` binary directly ("serve")
+├── .claude-plugin/             # plugin manifests (plugin.json, marketplace.json)
+├── hooks/
+│   └── hooks.json              # PostToolUse on Write|Edit|MultiEdit → `seam-mcp hook-post-edit`
+├── skills/
+│   └── seam-guard/SKILL.md     # agent skill that teaches the model when/how to run verify
+├── scripts/
+│   ├── run-seam.sh             # launcher: prefers `seam-mcp` on PATH → target/release → target/debug
+│   ├── demo.sh                 # end-to-end demo on the seeded fixture
+│   └── package-release.sh      # tars dist/seam-mcp-<os>-<arch>.tar.gz for GitHub releases
+├── .github/workflows/
+│   ├── ci.yml                  # fmt / clippy / test (ubuntu+macos) / demo-smoke
+│   └── release.yml             # cross-compile + publish GitHub release on tags
+├── docs/
+│   └── ARCHITECTURE.md         # this file
+├── examples/
+│   └── broken-fullstack/       # fixture with 4 seeded cross-boundary bugs (demo + perf gate)
+└── crates/
+    ├── seam-core/              # library: the whole engine, no I/O policy of its own
+    │   └── src/
+    │       ├── lib.rs          # pub mods + re-exports Result/SeamError
+    │       ├── error.rs        # SeamError (thiserror) — the only error type; no unwrap/expect/panic
+    │       ├── ir.rs           # ContractNode, NodeKind, Mismatch/MismatchKind, CanonicalType, sanitize_text
+    │       ├── index.rs        # Lang, gitignore-aware walker, canonical_root / resolve_in_root sandboxing
+    │       ├── db.rs           # Store: SQLite (WAL, synchronous=NORMAL, busy_timeout=5000) at <root>/.seam/seam.db
+    │       ├── diff.rs         # deterministic seam diff engine (producers ↔ consumers)
+    │       ├── lazy_re.rs      # panic-free lazy regex (invalid pattern → warn + never match)
+    │       └── extract/        # one ContractExtractor per language + mod.rs registry + util.rs helpers
+    │           ├── mod.rs  util.rs  env.rs  sql.rs  prisma.rs
+    │           ├── rust.rs  ts.rs  go.rs  python.rs
+    └── seam-mcp/               # binary crate: stdio MCP server, hook, CLI — the only place I/O policy lives
+        └── src/
+            ├── main.rs         # clap CLI (serve | hook-post-edit | verify) + rmcp #[tool_router]: nodes,
+            │                   #   verify_seams, trace_seam, find_dead_contracts, seam_map
+            ├── hook.rs         # one-shot PostToolUse hook process
+            ├── verify.rs       # `seam-mcp verify` one-shot CLI (--root/--paths/--severity/--json)
+            └── lib.rs
+```
 
-Day 14 perf gate is automated in `crates/seam-mcp/tests/perf_gate.rs` (single sequential test,
-min-of-N timings; thresholds enforced only under `cargo test --release` so debug runs just print).
-Measured on the release binary 2026-12-14: warm `verify` 5.4ms (gate <30ms), cold process start
-5.3ms (gate <15ms), `hook-post-edit` 4.0ms incl. process start (gate <15ms), peak RSS 8.5MB
-(gate <25MB), binary 11.7MB stripped (gate <20MB); full cold index 149ms (info only).
-Days 18–20 (severity filter, `--paths` scoping, `--json` for CI, MCP `paths`/`severity` params)
-are implemented in `diff.rs` / `main.rs` / `verify.rs`.
+Boundary rule: **all extraction/indexing/diffing logic lives in `seam-core`;
+`seam-mcp` only wires it to stdio JSON-RPC, the hook protocol, and the CLI.**
+That keeps the engine testable without spawning processes.
 
-2026-12-15 final push — everything below is DONE and verified: `cargo test --workspace` 16/16
-passing (11 extractor/diff + 5 integration), release perf gate green (warm verify 5.2ms,
-cold start 5.2ms, hook 4.8ms, RSS 9.1MB, binary 12.4MB), `scripts/demo.sh` runs end-to-end
-(verify catches the seeded bugs, hook warns on a breaking edit, silent on a clean repo).
+## End-to-end data flow
 
-2026-12-15 shipped to GitHub (user approved the push): `main` pushed at `f375cf9`, tag `v0.1.0`
-pushed, release https://github.com/astitvagarhewal-star/seam-mcp/releases/tag/v0.1.0 published
-with asset `seam-mcp-linux-x86_64.tar.gz`. Install: `/plugin marketplace add astitvagarhewal-star/seam-mcp`.
-**Nothing left in this plan — all 30 days complete.**
+1. **Incremental indexing → SQLite graph cache.** `Store::open` canonicalizes the
+   workspace root and opens `<root>/.seam/seam.db` (dir `0700`, db file `0600`,
+   WAL + `synchronous=NORMAL` + `busy_timeout=5000` set before anything else so
+   concurrent MCP calls never see `SQLITE_BUSY`). `index_repo` walks the repo
+   with the `ignore` crate (gitignore-aware, `follow_links(false)`, skip dirs
+   like `node_modules`/`target`/`.git`), and `index_file` stores per file:
+   path, blake3 hash, language, mtime, size. The (mtime, size) fast path skips
+   re-hashing unchanged files; files over 1 MB are skipped; each path is
+   canonicalized *before* reading, and anything resolving outside the root
+   (symlink escape) is skipped cleanly.
+2. **Extraction → normalized Contract IR.** `extract::extract_file(rel, text)`
+   dispatches on `Lang` to a `ContractExtractor` (tree-sitter for Rust/TS/JS,
+   regex-based `LazyRe` for SQL/Prisma/.env/YAML, etc.). Every extractor emits
+   `ContractNode`s — `Route`, `JsonField`, `Column`, `EnvKey` producers and
+   `FetchCall`, `SqlRef`, `EnvRead` consumers — with `file:line`. `.env` files
+   are parsed **key-only**: only the key names ever enter the IR. All node
+   fields pass through `sanitize_text` (control chars stripped, byte-bounded).
+   Types are normalized into `CanonicalType` (`Null/Boolean/Number/String/
+   Array/Object/Unknown`) via per-language `from_rust` / `from_ts` / `from_python`
+   / `from_go` / `from_sql`, so `Option<T>`, `T | null`, `T | undefined`, SQL
+   `NULL`, and Go `*T` all compare equal.
+3. **Diff → mismatches.** `diff.rs` matches producers to consumers across
+   languages (route paths normalized: `{id}` ↔ `${id}` ↔ `:id`) and emits
+   deterministic, sorted `Mismatch`es: `MISSING_ENDPOINT`, `FIELD_REMOVED`,
+   `TYPE_MISMATCH`, `SCHEMA_COLUMN_DRIFT`, `MISSING_ENV_KEY`, `ORPHAN_ENV_VAR`,
+   each with exact `file:line` on both sides. Comparison is on `CanonicalType`,
+   never on raw source strings.
+4. **Serving.** Three front doors, all reading the same store:
+   - `seam-mcp serve` — long-lived rmcp stdio MCP server exposing the tools
+     `nodes`, `verify_seams`, `trace_seam`, `find_dead_contracts`, `seam_map`.
+     All `Store`/diff work runs inside `spawn_blocking` behind a semaphore
+     sized by `available_parallelism()`; `SeamError` maps to MCP errors with
+     a `{"seam_error": kind}` payload, and `PathEscape` returns a generic
+     message (details go to stderr).
+   - `seam-mcp hook-post-edit` — one-shot PostToolUse hook (wired in
+     `hooks/hooks.json`): re-indexes only the edited files from the payload,
+     sandboxing every `file_path` to the workspace root; prints a <10-line
+     warning only when a cross-boundary contract broke, empty stdout + exit 0
+     otherwise. Synchronous by design — it fires once per tool call.
+   - `seam-mcp verify` — one-shot CLI (`--root/--paths/--severity/--json`) for
+     CI and scripts; rejects `..` in `--paths`.
 
-## Phase 1 — working end-to-end (Days 1–10) ✅ DONE 2026-12-14
+## Invariants
 
-- **Day 1** — Repo scaffold: `git init`, Cargo workspace (`seam-core` + `seam-mcp`), dependency compile spike proving rmcp 3.13 + tree-sitter 0.27 grammar set + rusqlite (bundled) + blake3 + ignore compile together. Plugin manifests (`.claude-plugin/`, `.mcp.json`, `hooks/hooks.json`, `skills/seam-guard/SKILL.md`, `scripts/run-seam.sh`).
-- **Day 2** — rmcp stdio spike: `serve` subcommand answering `tools/list` / `tools/call` over piped JSON-RPC; README quickstart; `PLAN.md`.
-- **Day 3** — seam-core IR: `ContractNode` / `SeamEdge` types, mismatch kinds, SQLite schema (`files`, `nodes`, `edges`).
-- **Day 4** — Incremental indexer: blake3 hash-skip, `ignore`-based repo walk, delete-then-reinsert nodes per file.
-- **Day 5** — TypeScript/TSX extractor: `fetch`/axios call sites (method + path) and TS interfaces (name + fields + types).
-- **Day 6** — Rust extractor: Axum route macros (`#[get("/api/...")]` → method + path) and Serde structs (field names incl. `#[serde(rename)]`, basic types).
-- **Day 7** — SQL extractor: `CREATE TABLE` / `ALTER TABLE ... ADD|DROP COLUMN` producers; raw SQL string literals in code as consumers (table.column refs).
-- **Day 8** — Env/config extractor: `.env` / `.env.example` keys and `docker-compose.yml` `environment:` keys as producers; `std::env::var("X")` / `process.env.X` reads as consumers.
-- **Day 9** — Seam diff engine: match producers↔consumers, emit `MISSING_ENDPOINT`, `FIELD_REMOVED`, `TYPE_MISMATCH`, `SCHEMA_COLUMN_DRIFT`, `MISSING_ENV_KEY`, `ORPHAN_ENV_VAR` with `file:line` on both sides.
-- **Day 10** — The 4 MCP tools (`verify_seams`, `trace_seam`, `find_dead_contracts`, `seam_map`) + `hook-post-edit` subcommand (empty stdout when clean, <10-line warning when broken) + `examples/broken-fullstack/` fixture with 4 seeded bugs + integration tests; `cargo test` green.
+These are load-bearing. Breaking any of them breaks the product's promise:
 
-## Phase 2 — harden (Days 11–20)
-
-- **Days 11–13** ✅ DONE 2026-12-14 — Integration tests in `crates/seam-mcp/tests/integration.rs` + `crates/seam-core/tests/extractors.rs`: every seeded bug caught with exact `file:line`; empty-stdout-after-fix hook lifecycle; stdio `tools/list`/`tools/call` smoke test; path-parameter normalization (`{id}` ↔ `${id}` ↔ `:id`).
-- **Day 14** ✅ DONE 2026-12-14 — Perf gate automated in `crates/seam-mcp/tests/perf_gate.rs` (release-only thresholds: warm `verify` < 30ms, cold start < 15ms, hook < 15ms, RSS < 25MB, binary < 20MB); release profile tuned (LTO thin, strip, codegen-units=1).
-- **Days 15–17** ✅ DONE 2026-12-15 — More consumers/producers: React Query (`useQuery`/`useInfiniteQuery`/`useMutation` string paths), axios incl. `axios.create(...)` aliases, Express (`app.<verb>` incl. `express.Router()` aliases), `sqlx::query!`/`query_as!`/`query_scalar!` raw strings (incl. `r##"..."##`), Prisma `model` blocks (`@@map`/`@map` → Column producers), Drizzle `pgTable`/`mysqlTable`/`sqliteTable` column producers. Covered by tests in `crates/seam-core/tests/extractors.rs`.
-- **Days 18–20** ✅ implemented 2026-12-14 — Severity filtering (`verify_seams severity=error|warning`, `--severity`), `--paths` scoping + MCP `paths`, `--json` output mode for CI.
-
-## Phase 3 — ecosystem (Days 21–30)
-
-- **Days 21–24** ✅ DONE 2026-12-15 — Additional backend extractors: Python (FastAPI/Flask decorators incl. `<int:id>` params and `methods=["POST"]`, Pydantic `BaseModel` fields, `os.environ`/`os.getenv`/`getenv`, SQL string literals), Go (`net/http` `HandleFunc`/`Handle` + `mux.HandleFunc`, struct `json:"name"` tags → JsonField, `os.Getenv`, SQL strings); cross-language field drift tested Python↔TS in `extractors.rs` (`cross_language_field_drift_python_vs_ts`).
-- **Days 25–27** ✅ DONE 2026-12-15 — Marketplace polish: `marketplace.json` owner set to `astitvagarhewal-star`, README install docs with 3 options (plugin via `/plugin marketplace add astitvagarhewal-star/seam-mcp`, prebuilt release binary from GitHub releases, `cargo install --path`), `scripts/package-release.sh` builds + tars `dist/seam-mcp-<os>-<arch>.tar.gz` for release attachment; release binary verified at 12.4MB stripped.
-- **Days 28–29** ✅ DONE 2026-12-15 — README: mermaid architecture diagram, "How it works" deep dive (IR, extractors, route normalization, incremental indexing, diff engine), real demo output; `scripts/demo.sh` runs verify on `examples/broken-fullstack`, a breaking-edit hook warning, and a silent clean-repo hook.
-- **Day 30** ✅ DONE 2026-12-15 — v0.1.0 release: `CHANGELOG.md` entry, PLAN.md finalized, release build + full test suite green (16/16 + perf gate), commit `f375cf9` + tag `v0.1.0` on `main`, pushed to GitHub and release published at `astitvagarhewal-star/seam-mcp/releases/tag/v0.1.0` with the prebuilt binary `seam-mcp-linux-x86_64.tar.gz` attached.
+- **stderr-only logging on stdio paths.** `serve` and `hook-post-edit` speak
+  JSON-RPC / hook JSON on stdout, so *all* tracing goes to stderr
+  (`tracing_subscriber` with `with_writer(std::io::stderr)`). Nothing may ever
+  `println!` diagnostic output on the stdio channel.
+- **Key-only `.env` — zero secret persistence.** Env extractors record key
+  names only; values are never stored in SQLite, never returned by tools, never
+  printed by the hook. Pinned by `crates/seam-mcp/tests/hardening.rs`, which
+  scans node fields, raw db bytes (incl. `-wal`), and hook output for a seeded
+  secret value.
+- **Workspace-root sandboxing.** Every path from any input (CLI args, MCP
+  params, hook payload `file_path`s) goes through `resolve_in_root` /
+  `canonical_root`: canonicalize (falling back to lexical), then verify the
+  result stays under the canonical root, else `SeamError::PathEscape`. `..`
+  segments are rejected outright. Symlinks that resolve outside the root are
+  skipped, never read.
+- **No panics in non-test code.** `SeamError` (thiserror) is the only error
+  type in `seam-core`; no `unwrap`/`expect`/`panic!`. Regexes compile through
+  `LazyRe`, where an invalid pattern logs a warning and never matches instead
+  of panicking.
+- **Input hygiene.** Files over 1 MB are skipped; all extracted text passes
+  `sanitize_text` (strips control characters except `\n`/`\t`, enforces a byte
+  cap); MCP payloads are recursively length-bounded by `sanitize_payload`.
+- **Performance budgets, gated in CI.** `crates/seam-mcp/tests/perf_gate.rs`
+  asserts (release builds only; debug runs just print): warm `verify` < 30 ms,
+  cold process start < 15 ms, `hook-post-edit` incl. process start < 15 ms,
+  peak RSS < 25 MB, stripped release binary < 20 MB. The CI `test` job runs it
+  with `cargo test -p seam-mcp --test perf_gate --release --locked`.
+- **Concurrency safety.** SQLite is opened with `busy_timeout=5000` *before*
+  switching to WAL (with a race-tolerant retry), and all blocking store work in
+  the MCP server is serialized through a semaphore + `spawn_blocking`, so
+  parallel tool calls can't corrupt the index or deadlock the runtime.

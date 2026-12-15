@@ -4,7 +4,7 @@
 //! `CARGO_BIN_EXE_seam-mcp` points at the optimized binary. Plain `cargo test`
 //! prints the same numbers without asserting.
 //!
-//! Gates (from PLAN.md Day 14): warm `verify` < 30ms on the fixture, process
+//! Gates (budgets documented in docs/ARCHITECTURE.md): warm `verify` < 30ms on the fixture, process
 //! cold start < 15ms, `hook-post-edit` (incl. process start) < 15ms,
 //! peak RSS < 25MB, stripped release binary < 20MB.
 
