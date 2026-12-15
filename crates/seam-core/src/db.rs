@@ -53,10 +53,21 @@ pub struct Store {
 
 impl Store {
     pub fn open(root: &Path) -> Result<Store> {
+        // Work from the canonical root everywhere: containment checks must not
+        // be fooled by symlinked path components (e.g. /tmp on macOS).
+        let root = crate::index::canonical_root(root);
         let dir = root.join(".seam");
         std::fs::create_dir_all(&dir).map_err(|e| SeamError::io(dir.display().to_string(), e))?;
         let db = dir.join("seam.db");
         let conn = Connection::open(&db)?;
+        // The index holds only contract metadata (never .env values), but keep
+        // it owner-only anyway: .seam dir 0700, db file 0600 (unix).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600));
+        }
         // busy_timeout FIRST: switching journal_mode takes a lock and must be
         // able to wait for a concurrent connection instead of failing instantly
         // with SQLITE_BUSY. Then WAL + NORMAL, so concurrent readers/writer
@@ -98,10 +109,7 @@ impl Store {
         if !has_size {
             conn.execute_batch("ALTER TABLE files ADD COLUMN size INTEGER NOT NULL DEFAULT 0;")?;
         }
-        Ok(Store {
-            root: root.to_path_buf(),
-            conn,
-        })
+        Ok(Store { root, conn })
     }
 
     /// Absolute path of the SQLite file (used by tests to prove secrets are
@@ -112,7 +120,25 @@ impl Store {
 
     /// Index one repo-relative file. Returns Ok(true) if the file changed.
     pub fn index_file(&mut self, rel: &str) -> Result<bool> {
-        let abs = self.root.join(rel);
+        let joined = self.root.join(rel);
+        // Defense in depth: resolve symlinks immediately before touching the
+        // filesystem and reject anything that lands outside the canonical
+        // workspace root (a symlink inside the repo must not let us read
+        // outside the root).
+        let abs = match std::fs::canonicalize(&joined) {
+            Ok(c) if c.starts_with(&self.root) => c,
+            Ok(_) => {
+                // resolves outside the workspace root (e.g. a symlink): skip
+                // cleanly rather than aborting the whole index pass
+                tracing::warn!(
+                    file = rel,
+                    "skipping path that resolves outside the workspace root"
+                );
+                self.remove_file(rel)?;
+                return Ok(false);
+            }
+            Err(_) => joined, // not on disk: handled by the metadata check below
+        };
         let meta = match std::fs::metadata(&abs) {
             Ok(m) => m,
             Err(_) => {

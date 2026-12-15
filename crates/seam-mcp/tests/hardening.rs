@@ -163,6 +163,32 @@ fn files_over_1mb_are_skipped() {
     let _ = fs::remove_dir_all(&root);
 }
 
+// a symlink inside the repo that resolves outside the workspace root must be
+// skipped cleanly — its target is never read or indexed
+#[cfg(unix)]
+#[test]
+fn symlink_escaping_root_is_skipped() {
+    use std::os::unix::fs::symlink;
+    let root = temp_root("symlink");
+    fs::write(root.join("real.ts"), "fetch('/api/real');\n").unwrap();
+    let outside =
+        std::env::temp_dir().join(format!("seam-symlink-target-{}.ts", std::process::id()));
+    fs::write(&outside, "fetch('/api/secret-outside');\n").unwrap();
+    symlink(&outside, root.join("evil.ts")).unwrap();
+
+    let mut store = Store::open(&root).unwrap();
+    store.index_repo().unwrap();
+    // direct index of the symlink (hook path): skipped, target never read
+    let changed = store.index_file("evil.ts").unwrap();
+    assert!(!changed, "symlink escaping the root must not be indexed");
+    let nodes = store.all_nodes().unwrap();
+    assert!(nodes.iter().any(|n| n.file == "real.ts"));
+    assert!(nodes.iter().all(|n| !n.name.contains("secret-outside")));
+
+    let _ = fs::remove_file(&outside);
+    let _ = fs::remove_dir_all(&root);
+}
+
 // (d) concurrent hook + verify SQLite access: WAL + busy_timeout must prevent
 // SQLITE_BUSY / lock errors under parallel readers and writers.
 #[test]

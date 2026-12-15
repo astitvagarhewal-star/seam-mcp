@@ -71,10 +71,21 @@ pub struct SeamMapParams {}
 /// machine-readable `seam_error` kind in the error data payload.
 fn to_mcp(e: SeamError) -> McpError {
     let kind = e.kind().to_string();
-    McpError::internal_error(
-        format!("{e}"),
-        Some(serde_json::json!({ "seam_error": kind })),
-    )
+    match &e {
+        // Don't echo attempted paths back over MCP; log the detail locally on
+        // stderr and return a generic message to the client.
+        SeamError::PathEscape { .. } => {
+            tracing::warn!(error = %e, "rejected path outside the workspace root");
+            McpError::internal_error(
+                "path is outside the workspace root",
+                Some(serde_json::json!({ "seam_error": kind })),
+            )
+        }
+        _ => McpError::internal_error(
+            format!("{e}"),
+            Some(serde_json::json!({ "seam_error": kind })),
+        ),
+    }
 }
 
 /// Reject path filters that try to escape the workspace root (`..` segments).
