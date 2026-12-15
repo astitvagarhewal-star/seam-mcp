@@ -388,18 +388,7 @@ fn check_shared_types(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
                     field_names_match(pf_field, sf_field)
                 });
 
-                if producer_match.is_none() {
-                    out.push(Mismatch {
-                        kind: MismatchKind::FieldRemoved,
-                        severity: Severity::Error,
-                        message: format!(
-                            "Shared type `{struct_name}` has field `{sf_field}` but backend struct does not",
-                        ),
-                        producer: None,
-                        consumer: Some(sf.node_ref()),
-                    });
-                } else {
-                    let pf = producer_match.unwrap();
+                if let Some(pf) = producer_match {
                     let a = CanonicalType::from_lang(&pf.lang, &pf.detail);
                     let b = CanonicalType::from_lang(&sf.lang, &sf.detail);
                     if a != CanonicalType::Unknown && b != CanonicalType::Unknown && a != b {
@@ -414,6 +403,16 @@ fn check_shared_types(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
                             consumer: Some(sf.node_ref()),
                         });
                     }
+                } else {
+                    out.push(Mismatch {
+                        kind: MismatchKind::FieldRemoved,
+                        severity: Severity::Error,
+                        message: format!(
+                            "Shared type `{struct_name}` has field `{sf_field}` but backend struct does not",
+                        ),
+                        producer: None,
+                        consumer: Some(sf.node_ref()),
+                    });
                 }
             }
         }
@@ -431,18 +430,7 @@ fn check_shared_types(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
                     field_names_match(cf_field, sf_field)
                 });
 
-                if consumer_match.is_none() {
-                    out.push(Mismatch {
-                        kind: MismatchKind::FieldRemoved,
-                        severity: Severity::Error,
-                        message: format!(
-                            "Shared type `{struct_name}` has field `{sf_field}` but frontend interface does not",
-                        ),
-                        producer: Some(sf.node_ref()),
-                        consumer: None,
-                    });
-                } else {
-                    let cf = consumer_match.unwrap();
+                if let Some(cf) = consumer_match {
                     let a = CanonicalType::from_lang(&sf.lang, &sf.detail);
                     let b = CanonicalType::from_lang(&cf.lang, &cf.detail);
                     if a != CanonicalType::Unknown && b != CanonicalType::Unknown && a != b {
@@ -457,6 +445,16 @@ fn check_shared_types(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
                             consumer: Some(cf.node_ref()),
                         });
                     }
+                } else {
+                    out.push(Mismatch {
+                        kind: MismatchKind::FieldRemoved,
+                        severity: Severity::Error,
+                        message: format!(
+                            "Shared type `{struct_name}` has field `{sf_field}` but frontend interface does not",
+                        ),
+                        producer: Some(sf.node_ref()),
+                        consumer: None,
+                    });
                 }
             }
         }
@@ -638,8 +636,8 @@ fn check_response_shapes(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
                 .unwrap_or(&struct_lower);
             iface_base == struct_base
                 || iface_lower == struct_lower
-                || iface_lower.contains(&struct_base)
-                || struct_lower.contains(&iface_base)
+                || iface_lower.contains(struct_base)
+                || struct_lower.contains(iface_base)
         });
 
         let Some(iface_name) = matched_iface else {
@@ -660,7 +658,23 @@ fn check_response_shapes(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
                 field_names_match(pf_field, cf_field)
             });
 
-            if consumer_match.is_none() {
+            if let Some(cf) = consumer_match {
+                // Type check
+                let a = CanonicalType::from_lang(&pf.lang, &pf.detail);
+                let b = CanonicalType::from_lang(&cf.lang, &cf.detail);
+                if a != CanonicalType::Unknown && b != CanonicalType::Unknown && a != b {
+                    out.push(Mismatch {
+                        kind: MismatchKind::TypeMismatch,
+                        severity: Severity::Warning,
+                        message: format!(
+                            "`{struct_name}.{pf_field}` type drift: backend `{}` vs frontend `{}`",
+                            pf.detail, cf.detail
+                        ),
+                        producer: Some(pf.node_ref()),
+                        consumer: Some(cf.node_ref()),
+                    });
+                }
+            } else {
                 // Field in producer struct but not in consumer interface
                 out.push(Mismatch {
                     kind: MismatchKind::FieldRemoved,
@@ -671,26 +685,6 @@ fn check_response_shapes(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
                     producer: Some(pf.node_ref()),
                     consumer: None,
                 });
-            } else {
-                // Type check
-                let a = CanonicalType::from_lang(&pf.lang, &pf.detail);
-                let b = CanonicalType::from_lang(
-                    &consumer_match.unwrap().lang,
-                    &consumer_match.unwrap().detail,
-                );
-                if a != CanonicalType::Unknown && b != CanonicalType::Unknown && a != b {
-                    out.push(Mismatch {
-                        kind: MismatchKind::TypeMismatch,
-                        severity: Severity::Warning,
-                        message: format!(
-                            "`{struct_name}.{pf_field}` type drift: backend `{}` vs frontend `{}`",
-                            pf.detail,
-                            consumer_match.unwrap().detail
-                        ),
-                        producer: Some(pf.node_ref()),
-                        consumer: Some(consumer_match.unwrap().node_ref()),
-                    });
-                }
             }
         }
 

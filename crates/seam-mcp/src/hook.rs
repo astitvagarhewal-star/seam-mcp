@@ -30,10 +30,15 @@ pub fn run_hook_post_edit() -> anyhow::Result<()> {
     // Hook payloads are tiny JSON objects; cap stdin so a malformed stream
     // cannot make the per-edit hook allocate unbounded memory.
     const MAX_HOOK_PAYLOAD_BYTES: u64 = 1024 * 1024;
-    std::io::Read::read_to_string(
+    if std::io::Read::read_to_string(
         &mut std::io::Read::take(std::io::stdin(), MAX_HOOK_PAYLOAD_BYTES),
         &mut buf,
-    )?;
+    )
+    .is_err()
+    {
+        // Invalid UTF-8 or other read errors must not break the agent loop
+        return Ok(());
+    }
     match handle_payload(&buf) {
         Ok(out) => {
             if !out.is_empty() {
