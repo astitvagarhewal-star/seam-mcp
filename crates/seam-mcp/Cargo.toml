@@ -3,7 +3,7 @@ readme = "../../README.md"
 name = "seam-mcp"
 description = "Single-binary MCP server + Claude Code plugin detecting cross-boundary wire-contract drift"
 edition.workspace = true
-version.workspace = true
+version = "0.1.1"
 license.workspace = true
 authors.workspace = true
 

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.astitvagarhewal-star/seam-mcp",
+  "title": "Seam MCP",
+  "description": "Single-binary Rust MCP server detecting cross-stack API, schema, and env contract drift.",
+  "repository": {
+    "url": "https://github.com/astitvagarhewal-star/seam-mcp",
+    "source": "github"
+  },
+  "version": "0.1.1",
+  "packages": [
+    {
+      "registryType": "cargo",
+      "identifier": "seam-mcp",
+      "version": "0.1.1",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
