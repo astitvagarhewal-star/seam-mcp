@@ -1,6 +1,10 @@
 # Seam MCP
 
+[![astitvagarhewal-star/seam-mcp MCP server](https://glama.ai/mcp/servers/astitvagarhewal-star/seam-mcp/badges/score.svg)](https://glama.ai/mcp/servers/astitvagarhewal-star/seam-mcp)
+
 A single-binary Rust MCP server and agent skill suite that detects cross-boundary wire-contract drift across full-stack repositories in real time. Compatible with coding agents including Antigravity, Claude Code, Codex, Cursor, GitHub Copilot, and OpenCode.
+
+> **Try it on Glama** — Browse [`seam-mcp` on Glama](https://glama.ai/mcp/servers/astitvagarhewal-star/seam-mcp) to review its tools and quality score, or test it online with the [MCP Inspector](https://glama.ai/mcp/inspector) before installing it locally.
 
 ## Prerequisites
 
