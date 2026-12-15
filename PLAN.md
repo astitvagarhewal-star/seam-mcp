@@ -2,7 +2,7 @@
 
 One commit per day (minimum). Phase 1 (Days 1–10) ships a working end-to-end v1.
 
-## Status — 2026-12-15: ALL PHASES COMPLETE ✅ — v0.1.0 shipped (tag `v0.1.0`, see CHANGELOG.md)
+## Status — 2026-12-15: ALL PHASES COMPLETE ✅ — v0.1.0 shipped AND LIVE on GitHub (commit `f375cf9` on `main`, tag `v0.1.0`, release with binary asset — see CHANGELOG.md)
 
 Days 1–10 are implemented and green: `cargo test --workspace` 11/11 passing; the 4 seeded
 bugs in `examples/broken-fullstack/` are caught with exact `file:line` on both sides
@@ -22,6 +22,11 @@ are implemented in `diff.rs` / `main.rs` / `verify.rs`.
 passing (11 extractor/diff + 5 integration), release perf gate green (warm verify 5.2ms,
 cold start 5.2ms, hook 4.8ms, RSS 9.1MB, binary 12.4MB), `scripts/demo.sh` runs end-to-end
 (verify catches the seeded bugs, hook warns on a breaking edit, silent on a clean repo).
+
+2026-12-15 shipped to GitHub (user approved the push): `main` pushed at `f375cf9`, tag `v0.1.0`
+pushed, release https://github.com/astitvagarhewal-star/seam-mcp/releases/tag/v0.1.0 published
+with asset `seam-mcp-linux-x86_64.tar.gz`. Install: `/plugin marketplace add astitvagarhewal-star/seam-mcp`.
+**Nothing left in this plan — all 30 days complete.**
 
 ## Phase 1 — working end-to-end (Days 1–10) ✅ DONE 2026-12-14
 
@@ -48,4 +53,4 @@ cold start 5.2ms, hook 4.8ms, RSS 9.1MB, binary 12.4MB), `scripts/demo.sh` runs 
 - **Days 21–24** ✅ DONE 2026-12-15 — Additional backend extractors: Python (FastAPI/Flask decorators incl. `<int:id>` params and `methods=["POST"]`, Pydantic `BaseModel` fields, `os.environ`/`os.getenv`/`getenv`, SQL string literals), Go (`net/http` `HandleFunc`/`Handle` + `mux.HandleFunc`, struct `json:"name"` tags → JsonField, `os.Getenv`, SQL strings); cross-language field drift tested Python↔TS in `extractors.rs` (`cross_language_field_drift_python_vs_ts`).
 - **Days 25–27** ✅ DONE 2026-12-15 — Marketplace polish: `marketplace.json` owner set to `astitvagarhewal-star`, README install docs with 3 options (plugin via `/plugin marketplace add astitvagarhewal-star/seam-mcp`, prebuilt release binary from GitHub releases, `cargo install --path`), `scripts/package-release.sh` builds + tars `dist/seam-mcp-<os>-<arch>.tar.gz` for release attachment; release binary verified at 12.4MB stripped.
 - **Days 28–29** ✅ DONE 2026-12-15 — README: mermaid architecture diagram, "How it works" deep dive (IR, extractors, route normalization, incremental indexing, diff engine), real demo output; `scripts/demo.sh` runs verify on `examples/broken-fullstack`, a breaking-edit hook warning, and a silent clean-repo hook.
-- **Day 30** ✅ DONE 2026-12-15 — v0.1.0 release: `CHANGELOG.md` entry, PLAN.md finalized, release build + full test suite green, commit + tag `v0.1.0`, GitHub repo/publish attempted (`gh repo create astitvagarhewal-star/seam-mcp --source . --remote origin --push`).
+- **Day 30** ✅ DONE 2026-12-15 — v0.1.0 release: `CHANGELOG.md` entry, PLAN.md finalized, release build + full test suite green (16/16 + perf gate), commit `f375cf9` + tag `v0.1.0` on `main`, pushed to GitHub and release published at `astitvagarhewal-star/seam-mcp/releases/tag/v0.1.0` with the prebuilt binary `seam-mcp-linux-x86_64.tar.gz` attached.
