@@ -222,6 +222,8 @@ Core static-analysis tools exposed over MCP `stdio` and backed by `seam-core`'s 
 
 The repository includes an intentionally broken polyglot workspace in `examples/broken-fullstack/` (a Rust backend, TypeScript API client, and SQL migration `002_drop_name.sql` that drops a column still expected by the API layer):
 
+ mcp-name: io.github.astitvagarhewal-star/seam-mcp
+ 
 ```bash
 git clone [https://github.com/astitvagarhewal-star/seam-mcp.git](https://github.com/astitvagarhewal-star/seam-mcp.git)
 cd seam-mcp
