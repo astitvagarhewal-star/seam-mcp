@@ -250,6 +250,21 @@ impl Store {
     pub fn index_repo(&mut self) -> Result<usize> {
         let files = crate::index::walk_files(&self.root);
         let mut changed = 0;
+        // Collect current files for stale entry detection
+        let current_files: std::collections::HashSet<String> = files
+            .iter()
+            .filter_map(|f| {
+                let rel = f
+                    .strip_prefix(&self.root)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                if rel.is_empty() {
+                    None
+                } else {
+                    Some(rel)
+                }
+            })
+            .collect();
         for f in files {
             let rel = f
                 .strip_prefix(&self.root)
@@ -262,7 +277,34 @@ impl Store {
                 changed += 1;
             }
         }
+        // Purge stale entries for deleted/renamed files
+        self.purge_stale_entries(&current_files)?;
         Ok(changed)
+    }
+
+    /// Purge nodes and files entries for paths no longer in the repo.
+    /// This must be called after indexing to detect deleted/renamed files.
+    pub fn purge_stale_entries(
+        &mut self,
+        current_files: &std::collections::HashSet<String>,
+    ) -> Result<()> {
+        // Get all tracked files from the database
+        let tracked: std::collections::HashSet<String> = self
+            .conn
+            .prepare("SELECT path FROM files")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        // Find stale files (tracked but not in current scan)
+        let stale: Vec<String> = tracked.difference(current_files).cloned().collect();
+
+        for path in stale {
+            tracing::debug!(file = %path, "purging stale index entry (deleted/renamed file)");
+            self.remove_file(&path)?;
+        }
+
+        Ok(())
     }
 
     pub fn all_nodes(&self) -> Result<Vec<ContractNode>> {

@@ -293,3 +293,60 @@ fn cross_language_primitive_matrix_agrees() {
         assert_eq!(CanonicalType::from_sql(sql), *expected, "sql {sql}");
     }
 }
+
+#[test]
+fn sql_alter_table_drop_column_drift_detection() {
+    use seam_core::diff;
+    use seam_core::extract::extract_file;
+    use seam_core::ir::{ContractNode, MismatchKind, NodeKind, Severity};
+
+    // Test DROP COLUMN detection: when a column is dropped from the schema,
+    // but code still references it, we should detect SCHEMA_COLUMN_DRIFT
+    let mut nodes = Vec::new();
+
+    // Migration: CREATE TABLE with column 'old_field'
+    nodes.extend(extract_file(
+        "migrations/001_init.sql",
+        "CREATE TABLE items (\n  id INTEGER PRIMARY KEY,\n  old_field TEXT\n);",
+    ));
+
+    // Migration: DROP COLUMN old_field
+    nodes.extend(extract_file(
+        "migrations/002_drop.sql",
+        "ALTER TABLE items DROP COLUMN old_field;",
+    ));
+
+    // Code that still references the dropped column
+    nodes.push(ContractNode::new(
+        NodeKind::SqlRef,
+        "rs",
+        "backend/src/items.rs",
+        1,
+        "items.old_field".to_string(),
+        "items".to_string(),
+        "old_field".to_string(),
+    ));
+
+    let mm = diff::verify(&nodes);
+
+    // There should be drift detected because code reads old_field but it was dropped
+    let drift: Vec<_> = mm
+        .iter()
+        .filter(|m| {
+            m.kind == MismatchKind::SchemaColumnDrift && m.message.contains("items.old_field")
+        })
+        .collect();
+    assert!(
+        !drift.is_empty(),
+        "Expected SCHEMA_COLUMN_DRIFT for dropped column; got: {mm:?}"
+    );
+
+    // The drift should be an error, not a warning
+    for m in &drift {
+        assert_eq!(
+            m.severity,
+            Severity::Error,
+            "Dropped column drift should be ERROR; got: {m:?}"
+        );
+    }
+}

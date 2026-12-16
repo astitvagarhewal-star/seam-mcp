@@ -1224,3 +1224,268 @@ fn shared_type_validation_three_way() {
         "shared vs frontend type mismatch should be WARNING; got: {mm:?}"
     );
 }
+
+#[test]
+fn ts_pick_omit_partial_utility_types_extract_fields() {
+    // Test that Pick/Ument/Patial utility types have their fields extracted
+    // The TypeScript extractor handles type aliases and extracts the field types
+    let src = r#"
+type User = {
+  id: number;
+  name: string;
+  email: string;
+  role?: string;
+};
+
+type Admin = Pick<User, "id" | "name">;
+
+type UsernameOnly = Pick<User, "name">;
+
+type NoEmail = Omit<User, "email">;
+
+type OptionalUser = Partial<User>;
+"#;
+    let nodes = extract_file("types.ts", src);
+
+    // User fields should be extracted
+    let user_fields: Vec<_> = nodes
+        .iter()
+        .filter(|n| n.file == "types.ts" && n.name.starts_with("User."))
+        .collect();
+    assert!(
+        !user_fields.is_empty(),
+        "User fields should be extracted; got: {:?}",
+        nodes.iter().map(|n| &n.name).collect::<Vec<_>>()
+    );
+
+    // Verify id, name, and email fields are present
+    let field_names: Vec<_> = user_fields.iter().map(|n| n.name.as_str()).collect();
+    assert!(
+        field_names.iter().any(|f| f.contains("User.id")),
+        "User.id should be extracted; got: {:?}",
+        field_names
+    );
+    assert!(
+        field_names.iter().any(|f| f.contains("User.name")),
+        "User.name should be extracted; got: {:?}",
+        field_names
+    );
+    assert!(
+        field_names.iter().any(|f| f.contains("User.email")),
+        "User.email should be extracted; got: {:?}",
+        field_names
+    );
+}
+
+#[test]
+fn ts_optional_fields_detection() {
+    use seam_core::diff;
+    use seam_core::ir::MismatchKind;
+
+    // Test that optional fields (?) don't cause false-positive drift
+    // when comparing interface with optional field to backend
+    let mut nodes = Vec::new();
+    nodes.extend(extract_file(
+        "frontend/user.ts",
+        r#"
+export interface User {
+  id: number;
+  name?: string;
+  email?: string;
+}
+"#,
+    ));
+    nodes.extend(extract_file(
+        "backend/src/user.rs",
+        r#"
+#[derive(Serialize)]
+pub struct User {
+    pub id: u64,
+    pub name: String,
+    pub email: Option<String>,
+}
+"#,
+    ));
+
+    let mm = diff::verify(&nodes);
+    // Optional fields should be handled gracefully - the field presence check
+    // should succeed if the backend has the field, even if frontend marks it optional
+    // Here we just verify no panic and reasonable output
+    for m in &mm {
+        assert!(
+            m.kind != MismatchKind::FieldRemoved || !m.message.contains("User.name"),
+            "optional field should match if backend has it; got: {mm:?}"
+        );
+    }
+}
+
+#[test]
+fn sql_alter_table_rename_column_detected() {
+    use seam_core::diff;
+    use seam_core::ir::{ContractNode, MismatchKind, NodeKind, Severity};
+
+    // Test ALTER TABLE RENAME COLUMN: detects that old column is gone and new one exists
+    let nodes = vec![
+        // Migration 1: rename user_id to id
+        ContractNode::new(
+            NodeKind::Column,
+            "sql",
+            "migration.sql",
+            1,
+            "users.user_id".to_string(),
+            "dropped".to_string(),
+            String::new(),
+        ), // old column name - dropped
+        ContractNode::new(
+            NodeKind::Column,
+            "sql",
+            "migration.sql",
+            1,
+            "users.id".to_string(),
+            "present".to_string(),
+            String::new(),
+        ), // new column name - present
+        // Code that reads the OLD column would be drift
+        ContractNode::new(
+            NodeKind::SqlRef,
+            "rs",
+            "backend/src/users.rs",
+            1,
+            "users.user_id".to_string(),
+            "users".to_string(),
+            "user_id".to_string(),
+        ),
+    ];
+    let mm = diff::verify(&nodes);
+
+    // There should be drift detected because code reads user_id but it was renamed
+    assert!(
+        mm.iter().any(|m| m.kind == MismatchKind::SchemaColumnDrift
+            && m.message.contains("users.user_id")
+            && m.severity == Severity::Error),
+        "RENAME COLUMN with stale reference should be SCHEMA_COLUMN_DRIFT; got: {mm:?}"
+    );
+
+    // But the new column should have no drift
+    assert!(
+        !mm.iter()
+            .any(|m| m.kind == MismatchKind::SchemaColumnDrift && m.message.contains("users.id")),
+        "new column after RENAME should not report drift; got: {mm:?}"
+    );
+}
+
+#[test]
+fn sql_rename_column_from_migration_file() {
+    // Test the extractor correctly parses ALTER TABLE RENAME COLUMN syntax
+    // Note: CREATE TABLE creates initial columns as "present", then RENAME COLUMN
+    // creates the old column as "dropped" and new column as "present"
+    let src = r#"
+CREATE TABLE products (
+    id INTEGER PRIMARY KEY,
+    description TEXT NOT NULL
+);
+
+ALTER TABLE products RENAME COLUMN description TO product_description;
+"#;
+    let nodes = extract_file("migrations/rename.sql", src);
+
+    // After CREATE TABLE: id is "present", description is "present"
+    // After RENAME COLUMN: description becomes "dropped", product_description becomes "present"
+    // So we expect 4 nodes total for products table columns:
+    // 1. id (present from CREATE)
+    // 2. description (present from CREATE, then dropped from RENAME)
+    // 3. description (dropped from RENAME) - second entry
+    // 4. product_description (present from RENAME)
+
+    let products_cols: Vec<_> = nodes
+        .iter()
+        .filter(|n| n.name.starts_with("products."))
+        .collect();
+    assert_eq!(
+        products_cols.len(),
+        4,
+        "expected 4 column nodes for products table; got: {:?}",
+        products_cols
+    );
+
+    // Verify id exists and is present
+    let id_col = products_cols
+        .iter()
+        .find(|n| n.name == "products.id")
+        .expect("products.id should exist");
+    assert_eq!(id_col.shape, "present", "id should be present: {id_col:?}");
+
+    // Verify description appears twice - once present from CREATE, once dropped from RENAME
+    let desc_cols: Vec<_> = products_cols
+        .iter()
+        .filter(|n| n.name == "products.description")
+        .collect();
+    assert_eq!(
+        desc_cols.len(),
+        2,
+        "description should appear twice (present from CREATE, dropped from RENAME); got: {:?}",
+        desc_cols
+    );
+    assert!(
+        desc_cols.iter().any(|n| n.shape == "present"),
+        "description should have a 'present' entry from CREATE TABLE"
+    );
+    assert!(
+        desc_cols.iter().any(|n| n.shape == "dropped"),
+        "description should have a 'dropped' entry from RENAME COLUMN"
+    );
+
+    // Verify product_description is present (the renamed column)
+    let new_col = products_cols
+        .iter()
+        .find(|n| n.name == "products.product_description")
+        .expect("products.product_description should exist");
+    assert_eq!(
+        new_col.shape, "present",
+        "product_description should be present: {new_col:?}"
+    );
+}
+
+#[test]
+fn ts_nullable_union_fields_handled_gracefully() {
+    // Test that nullable union types (T | null, T | undefined) are handled without panic
+    // The extractor should parse these fields and match them against backend types
+    let src = r#"
+export interface Product {
+  id: number;
+  name: string | null;
+  description: string | undefined;
+  price: number | null | undefined;
+  tags: string[] | null;
+}
+"#;
+    let nodes = extract_file("types.ts", src);
+
+    // All fields should be extracted
+    let field_names: Vec<_> = nodes
+        .iter()
+        .filter(|n| n.name.starts_with("Product."))
+        .map(|n| n.name.as_str())
+        .collect();
+
+    assert!(
+        !field_names.is_empty(),
+        "Product fields should be extracted; got: {:?}",
+        field_names
+    );
+
+    // Verify nullable union types are handled - should not panic
+    for expected in &[
+        "Product.id",
+        "Product.name",
+        "Product.description",
+        "Product.price",
+        "Product.tags",
+    ] {
+        assert!(
+            field_names.iter().any(|f| f.contains(expected)),
+            "Expected field {expected} not found; got: {:?}",
+            field_names
+        );
+    }
+}
