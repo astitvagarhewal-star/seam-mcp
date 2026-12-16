@@ -212,6 +212,14 @@ pub fn extract_ddl(file: &str, text: &str, out: &mut Vec<ContractNode>) {
         let table = group(&cap, 1).to_lowercase();
         let col = unquote(group(&cap, 2)).to_lowercase();
         if CONSTRAINT_KEYWORDS.contains(&col.as_str()) {
+            // Column name matches a SQL keyword (primary, foreign, etc.)
+            // This could be a legitimate column named after a keyword, but also
+            // could be a constraint being added. Log for visibility but skip.
+            tracing::debug!(
+                table = %table,
+                col = %col,
+                "skipping column that matches SQL keyword (may be a constraint)"
+            );
             continue;
         }
         out.push(ContractNode::new(
@@ -228,6 +236,14 @@ pub fn extract_ddl(file: &str, text: &str, out: &mut Vec<ContractNode>) {
         let table = group(&cap, 1).to_lowercase();
         let col = unquote(group(&cap, 2)).to_lowercase();
         if CONSTRAINT_KEYWORDS.contains(&col.as_str()) {
+            // Column name matches a SQL keyword (primary, foreign, etc.)
+            // This could be a legitimate column named after a keyword, but also
+            // could be a constraint being dropped. Log for visibility but skip.
+            tracing::debug!(
+                table = %table,
+                col = %col,
+                "skipping column drop that matches SQL keyword (may be a constraint)"
+            );
             continue;
         }
         out.push(ContractNode::new(
