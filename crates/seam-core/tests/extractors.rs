@@ -6809,3 +6809,745 @@ pub fn check() {
         .iter()
         .any(|n| n.kind == NodeKind::Route && n.name == "GET /health"));
 }
+
+// ---------------------------------------------------------------------------
+// JSON Schema (Draft-07 / 2019-09 / 2020-12) and Avro .avsc extractors
+// ---------------------------------------------------------------------------
+
+fn schema_field<'a>(
+    nodes: &'a [seam_core::ir::ContractNode],
+    name: &str,
+) -> &'a seam_core::ir::ContractNode {
+    nodes
+        .iter()
+        .find(|n| n.kind == NodeKind::JsonField && n.name == name)
+        .unwrap_or_else(|| {
+            panic!(
+                "missing schema node `{name}`; got: {:?}",
+                nodes
+                    .iter()
+                    .filter(|n| n.kind == NodeKind::JsonField)
+                    .map(|n| &n.name)
+                    .collect::<Vec<_>>()
+            )
+        })
+}
+
+#[test]
+fn json_schema_draft07_definitions_required_optionality() {
+    let src = r##"{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "User": {
+      "type": "object",
+      "required": ["id", "email"],
+      "properties": {
+        "id": { "type": "integer" },
+        "email": { "type": "string" },
+        "nickname": { "type": "string" }
+      }
+    }
+  }
+}"##;
+    let nodes = extract_file("schemas/user.schema.json", src);
+    let marker = schema_field(&nodes, "User");
+    assert_eq!(marker.shape, "schema");
+    assert_eq!(marker.detail, "object");
+    assert_eq!(schema_field(&nodes, "User.id").detail, "number");
+    assert_eq!(schema_field(&nodes, "User.email").detail, "string");
+    assert_eq!(
+        schema_field(&nodes, "User.nickname").detail,
+        "string | null"
+    );
+    assert!(nodes
+        .iter()
+        .all(|n| n.lang == "json_schema" && n.kind == NodeKind::JsonField));
+}
+
+#[test]
+fn json_schema_draft2020_12_defs_scalars_and_collections() {
+    let src = r##"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "Order": {
+      "type": "object",
+      "required": ["id", "total", "active", "tags", "meta"],
+      "properties": {
+        "id": { "type": "integer" },
+        "total": { "type": "number" },
+        "active": { "type": "boolean" },
+        "tags": { "type": "array", "items": { "type": "string" } },
+        "meta": { "type": "object" },
+        "note": { "type": "string" }
+      }
+    }
+  }
+}"##;
+    let nodes = extract_file("contracts/order.json", src);
+    assert_eq!(schema_field(&nodes, "Order").detail, "object");
+    assert_eq!(schema_field(&nodes, "Order.id").detail, "number");
+    assert_eq!(schema_field(&nodes, "Order.total").detail, "number");
+    assert_eq!(schema_field(&nodes, "Order.active").detail, "boolean");
+    assert_eq!(schema_field(&nodes, "Order.tags").detail, "unknown[]");
+    assert_eq!(schema_field(&nodes, "Order.meta").detail, "object");
+    assert_eq!(schema_field(&nodes, "Order.note").detail, "string | null");
+    assert!(nodes.iter().all(|n| n.lang == "json_schema"));
+}
+
+#[test]
+fn json_schema_root_title_properties_and_enum() {
+    let src = r##"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Customer",
+  "type": "object",
+  "required": ["id"],
+  "properties": {
+    "id": { "type": "string" },
+    "tier": { "enum": ["free", "pro"] },
+    "address": {
+      "type": "object",
+      "required": ["city"],
+      "properties": { "city": { "type": "string" } }
+    }
+  }
+}"##;
+    let nodes = extract_file("schemas/customer.schema.json", src);
+    assert_eq!(schema_field(&nodes, "Customer").shape, "schema");
+    assert_eq!(schema_field(&nodes, "Customer").detail, "object");
+    assert_eq!(schema_field(&nodes, "Customer.id").detail, "string");
+    assert_eq!(
+        schema_field(&nodes, "Customer.tier").detail,
+        "string | null"
+    );
+    assert_eq!(
+        schema_field(&nodes, "Customer.address").detail,
+        "object | null"
+    );
+    assert_absent(&nodes, "schemas.customer");
+}
+
+#[test]
+fn json_schema_root_names_from_id_and_filename() {
+    let id_src = r##"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.com/schemas/Invoice.json",
+  "type": "object",
+  "required": ["amount"],
+  "properties": { "amount": { "type": "number" } }
+}"##;
+    let nodes = extract_file("whatever.json", id_src);
+    assert_eq!(schema_field(&nodes, "Invoice").detail, "object");
+    assert_eq!(schema_field(&nodes, "Invoice.amount").detail, "number");
+
+    let file_src = r##"{
+  "properties": { "id": { "type": "integer" } },
+  "required": ["id"]
+}"##;
+    let nodes = extract_file("schemas/order.schema.json", file_src);
+    assert_eq!(schema_field(&nodes, "order").detail, "object");
+    assert_eq!(schema_field(&nodes, "order.id").detail, "number");
+}
+
+#[test]
+fn json_schema_type_arrays_encode_nullability() {
+    let src = r##"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "Thing": {
+      "type": "object",
+      "required": ["a", "b", "c"],
+      "properties": {
+        "a": { "type": ["string", "null"] },
+        "b": { "type": ["integer", "null"] },
+        "c": { "type": ["boolean", "null"] },
+        "d": { "type": ["string", "null"] }
+      }
+    }
+  }
+}"##;
+    let nodes = extract_file("schemas/thing.schema.json", src);
+    assert_eq!(schema_field(&nodes, "Thing.a").detail, "string | null");
+    assert_eq!(schema_field(&nodes, "Thing.b").detail, "number | null");
+    assert_eq!(schema_field(&nodes, "Thing.c").detail, "boolean | null");
+    assert_eq!(schema_field(&nodes, "Thing.d").detail, "string | null");
+}
+
+#[test]
+fn json_schema_enum_inference_and_nullable_enum() {
+    let src = r##"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "Order": {
+      "type": "object",
+      "required": ["status", "maybe_status", "priority", "flag"],
+      "properties": {
+        "status": { "enum": ["pending", "paid"] },
+        "maybe_status": { "enum": ["pending", null] },
+        "priority": { "enum": [1, 2, 3] },
+        "flag": { "enum": [true, false] }
+      }
+    }
+  }
+}"##;
+    let nodes = extract_file("schemas/order.schema.json", src);
+    assert_eq!(schema_field(&nodes, "Order.status").detail, "string");
+    assert_eq!(
+        schema_field(&nodes, "Order.maybe_status").detail,
+        "string | null"
+    );
+    assert_eq!(schema_field(&nodes, "Order.priority").detail, "number");
+    assert_eq!(schema_field(&nodes, "Order.flag").detail, "boolean");
+}
+
+#[test]
+fn json_schema_format_normalization() {
+    let src = r##"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "Formats": {
+      "type": "object",
+      "required": ["id", "created", "email", "count", "ratio", "only_uuid", "only_int"],
+      "properties": {
+        "id": { "type": "string", "format": "uuid" },
+        "created": { "type": "string", "format": "date-time" },
+        "email": { "type": "string", "format": "email" },
+        "count": { "type": "integer", "format": "int64" },
+        "ratio": { "type": "number", "format": "double" },
+        "only_uuid": { "format": "uuid" },
+        "only_int": { "format": "int64" }
+      }
+    }
+  }
+}"##;
+    let nodes = extract_file("schemas/formats.schema.json", src);
+    for field in ["id", "created", "email", "only_uuid"] {
+        assert_eq!(
+            schema_field(&nodes, &format!("Formats.{field}")).detail,
+            "string"
+        );
+    }
+    for field in ["count", "ratio", "only_int"] {
+        assert_eq!(
+            schema_field(&nodes, &format!("Formats.{field}")).detail,
+            "number"
+        );
+    }
+}
+
+#[test]
+fn json_schema_refs_preserve_target_names() {
+    let src = r##"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "Address": {
+      "type": "object",
+      "required": ["city"],
+      "properties": { "city": { "type": "string" } }
+    },
+    "Order": {
+      "type": "object",
+      "required": ["id", "address"],
+      "properties": {
+        "id": { "type": "integer" },
+        "address": { "$ref": "#/$defs/Address" },
+        "billing_address": { "$ref": "#/$defs/Address" }
+      }
+    }
+  }
+}"##;
+    let nodes = extract_file("schemas/order.schema.json", src);
+    assert_eq!(schema_field(&nodes, "Order.address").detail, "Address");
+    assert_eq!(
+        schema_field(&nodes, "Order.billing_address").detail,
+        "Address | null"
+    );
+    assert_eq!(schema_field(&nodes, "Address.city").detail, "string");
+}
+
+#[test]
+fn json_schema_allof_merges_refs_and_inline_properties() {
+    let src = r##"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "Base": {
+      "type": "object",
+      "required": ["id"],
+      "properties": { "id": { "type": "integer" } }
+    },
+    "Audited": {
+      "type": "object",
+      "properties": { "created_at": { "type": "string" } }
+    },
+    "User": {
+      "allOf": [
+        { "$ref": "#/$defs/Base" },
+        { "$ref": "#/$defs/Audited" },
+        {
+          "type": "object",
+          "required": ["email"],
+          "properties": {
+            "email": { "type": "string" },
+            "nickname": { "type": "string" }
+          }
+        }
+      ]
+    }
+  }
+}"##;
+    let nodes = extract_file("schemas/user.schema.json", src);
+    assert_eq!(schema_field(&nodes, "User").detail, "object");
+    assert_eq!(schema_field(&nodes, "User.id").detail, "number");
+    assert_eq!(schema_field(&nodes, "User.email").detail, "string");
+    assert_eq!(
+        schema_field(&nodes, "User.created_at").detail,
+        "string | null"
+    );
+    assert_eq!(
+        schema_field(&nodes, "User.nickname").detail,
+        "string | null"
+    );
+}
+
+#[test]
+fn json_schema_seam_ignore_on_definitions_and_properties() {
+    let src = r##"{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "Visible": {
+      "type": "object",
+      "required": ["id", "email"],
+      "properties": {
+        // seam-ignore
+        "internal_token": { "type": "string" },
+        "id": { "type": "integer" },
+        "password_hash": { "type": "string" }, // seam-ignore
+        /* seam-ignore */
+        "salt": { "type": "string" },
+        "email": { "type": "string" }
+      }
+    },
+    // seam-ignore
+    "Hidden": {
+      "type": "object",
+      "properties": { "secret": { "type": "string" } }
+    }
+  }
+}"##;
+    let nodes = extract_file("schemas/visible.schema.json", src);
+    assert_eq!(schema_field(&nodes, "Visible.id").detail, "number");
+    assert_eq!(schema_field(&nodes, "Visible.email").detail, "string");
+    assert_absent(&nodes, "Visible.internal_token");
+    assert_absent(&nodes, "Visible.password_hash");
+    assert_absent(&nodes, "Visible.salt");
+    assert_absent(&nodes, "Hidden");
+    assert_absent(&nodes, "Hidden.secret");
+}
+
+#[test]
+fn json_schema_non_object_markers_and_special_property_names() {
+    let src = r##"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "Status": { "type": "string", "enum": ["a", "b"] },
+    "Tags": { "type": "array", "items": { "type": "string" } },
+    "Count": { "type": "integer" },
+    "Payload": {
+      "type": "object",
+      "required": ["user-id", "display.name", "quote\"key", "unicode_\u00e9"],
+      "properties": {
+        "user-id": { "type": "string" },
+        "display.name": { "type": "string" },
+        "quote\"key": { "type": "string" },
+        "unicode_\u00e9": { "type": "string" }
+      }
+    }
+  }
+}"##;
+    let nodes = extract_file("schemas/payload.schema.json", src);
+    assert_eq!(schema_field(&nodes, "Status").detail, "string");
+    assert_eq!(schema_field(&nodes, "Tags").detail, "unknown[]");
+    assert_eq!(schema_field(&nodes, "Count").detail, "number");
+    assert_eq!(schema_field(&nodes, "Payload").detail, "object");
+    for field in ["user-id", "display.name", "quote\"key", "unicode_é"] {
+        assert_eq!(
+            schema_field(&nodes, &format!("Payload.{field}")).detail,
+            "string"
+        );
+    }
+}
+
+#[test]
+fn json_schema_anyof_oneof_nullability_and_legacy_id() {
+    let src = r##"{
+  "id": "https://example.com/schemas/legacy.json",
+  "type": "object",
+  "required": ["a", "b", "c"],
+  "properties": {
+    "a": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+    "b": { "oneOf": [{ "type": "integer" }, { "type": "null" }] },
+    "c": { "oneOf": [{ "type": "string" }, { "type": "integer" }] }
+  }
+}"##;
+    let nodes = extract_file("contracts/legacy.schema.json", src);
+    assert_eq!(schema_field(&nodes, "legacy").detail, "object");
+    assert_eq!(schema_field(&nodes, "legacy.a").detail, "string | null");
+    assert_eq!(schema_field(&nodes, "legacy.b").detail, "number | null");
+    assert_eq!(schema_field(&nodes, "legacy.c").detail, "unknown");
+}
+
+#[test]
+fn json_schema_handles_detection_and_priority() {
+    let schema_body =
+        r##"{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}}}"##;
+    let suffix = extract_file("api/order.schema.json", schema_body);
+    assert_eq!(schema_field(&suffix, "order.id").detail, "number");
+
+    let declared = r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","title":"Thing","type":"object","required":["id"],"properties":{"id":{"type":"string"}}}"##;
+    let by_content = extract_file("contracts/thing.json", declared);
+    assert_eq!(schema_field(&by_content, "Thing.id").detail, "string");
+
+    let path_hint =
+        r##"{"title":"PathThing","properties":{"id":{"type":"number"}},"required":["id"]}"##;
+    let by_path = extract_file("schema/path_thing.json", path_hint);
+    assert_eq!(schema_field(&by_path, "PathThing.id").detail, "number");
+
+    let package = r##"{"name":"pkg","properties":{"private":true}}"##;
+    assert!(extract_file("package.json", package).is_empty());
+
+    let openapi = r##"{
+  "openapi": "3.0.0",
+  "info": {"title": "x", "version": "1"},
+  "components": {"schemas": {"User": {"type": "object", "properties": {"id": {"type": "integer"}}}}}
+}"##;
+    let nodes = extract_file("openapi.json", openapi);
+    assert!(nodes.iter().all(|n| n.lang == "openapi"));
+}
+
+#[test]
+fn json_schema_malformed_and_truncated_inputs_do_not_panic() {
+    let malformed = [
+        "",
+        "{",
+        "{\"$defs\": {",
+        "[]",
+        "null",
+        "\"just a string\"",
+        "{\"type\": \"object\", \"properties\": {\"a\": }}",
+        "{\"$schema\":\"http://json-schema.org/draft-07/schema#\", \"definitions\": {\"X\": {\"type\": \"string\"}",
+        "{\"a\": \"\\uD800\"}",
+        "{\"a\": \"\\uZZZZ\"}",
+        "{\"a\": 1e}",
+        "{\"$schema\":\"http://json-schema.org/draft-07/schema#\"} trailing",
+        "{\"a\": /* unterminated comment",
+        "{\"a\": // line comment with no newline",
+    ];
+    for input in malformed {
+        let nodes = extract_file("broken.schema.json", input);
+        assert!(
+            nodes.iter().all(|n| n.kind == NodeKind::JsonField),
+            "unexpected node kinds for malformed input"
+        );
+    }
+    let deep_list = format!(
+        "{{\"$defs\":{{\"Deep\":{{\"type\":\"array\",\"items\":{}}}}}",
+        "[".repeat(200)
+    );
+    let _ = extract_file("deep.schema.json", &deep_list);
+    let deep_obj = format!("{}{}", "{".repeat(300), "}".repeat(300));
+    let _ = extract_file("deep.schema.json", &deep_obj);
+}
+
+#[test]
+fn avro_record_primitives_and_logical_types() {
+    let src = r##"{
+  "type": "record",
+  "name": "Order",
+  "namespace": "com.example",
+  "fields": [
+    { "name": "id", "type": "long" },
+    { "name": "name", "type": "string" },
+    { "name": "raw", "type": "bytes" },
+    { "name": "price", "type": "double" },
+    { "name": "qty", "type": "int" },
+    { "name": "active", "type": "boolean" },
+    { "name": "created_at", "type": { "type": "long", "logicalType": "timestamp-millis" } },
+    { "name": "event_id", "type": { "type": "string", "logicalType": "uuid" } },
+    { "name": "amount", "type": { "type": "bytes", "logicalType": "decimal", "precision": 10, "scale": 2 } },
+    { "name": "birth_date", "type": { "type": "int", "logicalType": "date" } },
+    { "name": "elapsed", "type": { "type": "long", "logicalType": "time-micros" } }
+  ]
+}"##;
+    let nodes = extract_file("schemas/order.avsc", src);
+    let marker = schema_field(&nodes, "Order");
+    assert_eq!(marker.shape, "schema");
+    assert_eq!(marker.detail, "object");
+    assert!(nodes.iter().all(|n| n.lang == "avro"));
+    assert_eq!(schema_field(&nodes, "Order.id").detail, "number");
+    assert_eq!(schema_field(&nodes, "Order.name").detail, "string");
+    assert_eq!(schema_field(&nodes, "Order.raw").detail, "string");
+    assert_eq!(schema_field(&nodes, "Order.price").detail, "number");
+    assert_eq!(schema_field(&nodes, "Order.qty").detail, "number");
+    assert_eq!(schema_field(&nodes, "Order.active").detail, "boolean");
+    assert_eq!(schema_field(&nodes, "Order.created_at").detail, "string");
+    assert_eq!(schema_field(&nodes, "Order.event_id").detail, "string");
+    assert_eq!(schema_field(&nodes, "Order.amount").detail, "number");
+    assert_eq!(schema_field(&nodes, "Order.birth_date").detail, "string");
+    assert_eq!(schema_field(&nodes, "Order.elapsed").detail, "string");
+}
+
+#[test]
+fn avro_union_nullability() {
+    let src = r##"{
+  "type": "record",
+  "name": "User",
+  "fields": [
+    { "name": "id", "type": "long" },
+    { "name": "note", "type": ["null", "string"] },
+    { "name": "nickname", "type": ["string", "null"] },
+    { "name": "created_at", "type": ["null", { "type": "long", "logicalType": "timestamp-millis" }] },
+    { "name": "score", "type": ["double", "null"] },
+    { "name": "flex", "type": ["string", "int"] }
+  ]
+}"##;
+    let nodes = extract_file("schemas/user.avsc", src);
+    assert_eq!(schema_field(&nodes, "User.id").detail, "number");
+    assert_eq!(schema_field(&nodes, "User.note").detail, "string | null");
+    assert_eq!(
+        schema_field(&nodes, "User.nickname").detail,
+        "string | null"
+    );
+    assert_eq!(
+        schema_field(&nodes, "User.created_at").detail,
+        "string | null"
+    );
+    assert_eq!(schema_field(&nodes, "User.score").detail, "number | null");
+    assert_eq!(schema_field(&nodes, "User.flex").detail, "string");
+}
+
+#[test]
+fn avro_nested_records_emitted_and_referenced() {
+    let src = r##"{
+  "type": "record",
+  "name": "Order",
+  "fields": [
+    { "name": "id", "type": "long" },
+    {
+      "name": "customer",
+      "type": {
+        "type": "record",
+        "name": "Customer",
+        "fields": [
+          { "name": "name", "type": "string" },
+          { "name": "email", "type": "string" }
+        ]
+      }
+    },
+    {
+      "name": "items",
+      "type": {
+        "type": "array",
+        "items": {
+          "type": "record",
+          "name": "LineItem",
+          "fields": [
+            { "name": "sku", "type": "string" },
+            { "name": "qty", "type": "int" }
+          ]
+        }
+      }
+    },
+    {
+      "name": "shipping",
+      "type": {
+        "type": "map",
+        "values": {
+          "type": "record",
+          "name": "Address",
+          "fields": [{ "name": "city", "type": "string" }]
+        }
+      }
+    },
+    { "name": "billing", "type": "com.example.Address" }
+  ]
+}"##;
+    let nodes = extract_file("schemas/order.avsc", src);
+    assert_eq!(schema_field(&nodes, "Order.id").detail, "number");
+    assert_eq!(schema_field(&nodes, "Order.customer").detail, "Customer");
+    assert_eq!(schema_field(&nodes, "Order.items").detail, "unknown[]");
+    assert_eq!(schema_field(&nodes, "Order.shipping").detail, "object");
+    assert_eq!(schema_field(&nodes, "Order.billing").detail, "Address");
+    assert_eq!(schema_field(&nodes, "Customer.name").detail, "string");
+    assert_eq!(schema_field(&nodes, "Customer.email").detail, "string");
+    assert_eq!(schema_field(&nodes, "LineItem.sku").detail, "string");
+    assert_eq!(schema_field(&nodes, "LineItem.qty").detail, "number");
+    assert_eq!(schema_field(&nodes, "Address.city").detail, "string");
+}
+
+#[test]
+fn avro_top_level_array_and_qualified_names_use_short_names() {
+    let src = r##"[
+  {
+    "type": "record",
+    "name": "com.example.Order",
+    "fields": [{ "name": "id", "type": "long" }]
+  },
+  {
+    "type": "record",
+    "name": "Customer",
+    "fields": [{ "name": "email", "type": "string" }]
+  }
+]"##;
+    let nodes = extract_file("schemas/all.avsc", src);
+    assert_eq!(schema_field(&nodes, "Order").shape, "schema");
+    assert_eq!(schema_field(&nodes, "Order.id").detail, "number");
+    assert_eq!(schema_field(&nodes, "Customer.email").detail, "string");
+    assert_absent(&nodes, "com.example.Order");
+}
+
+#[test]
+fn avro_seam_ignore_on_records_fields_and_nested_records() {
+    let src = r##"[
+  // seam-ignore
+  {
+    "type": "record",
+    "name": "Internal",
+    "fields": [{ "name": "secret", "type": "string" }]
+  },
+  {
+    "type": "record",
+    "name": "User",
+    "fields": [
+      { "name": "id", "type": "long" },
+      { "name": "password_hash", "type": "string" }, // seam-ignore
+      // seam-ignore
+      { "name": "salt", "type": "string" },
+      // seam-ignore
+      {
+        "name": "hidden",
+        "type": {
+          "type": "record",
+          "name": "Hidden",
+          "fields": [{ "name": "x", "type": "string" }]
+        }
+      },
+      { "name": "email", "type": "string" }
+    ]
+  }
+]"##;
+    // Ignore suppression on a standalone line above the object literal is
+    // only attached to the *next* line, so verify the root record and field
+    // forms that anchor a single line.
+    let nodes = extract_file("schemas/user.avsc", src);
+    assert_eq!(schema_field(&nodes, "User.id").detail, "number");
+    assert_eq!(schema_field(&nodes, "User.email").detail, "string");
+    assert_absent(&nodes, "Internal");
+    assert_absent(&nodes, "Internal.secret");
+    assert_absent(&nodes, "User.password_hash");
+    assert_absent(&nodes, "User.salt");
+    assert_absent(&nodes, "User.hidden");
+    assert_absent(&nodes, "Hidden");
+    assert_absent(&nodes, "Hidden.x");
+
+    // Standalone directive directly above a single-line field object.
+    let field_src = r##"{
+  "type": "record",
+  "name": "Account",
+  "fields": [
+    { "name": "id", "type": "long" },
+    // seam-ignore
+    { "name": "password_hash", "type": "string" },
+    { "name": "email", "type": "string" }
+  ]
+}"##;
+    let nodes = extract_file("schemas/account.avsc", field_src);
+    assert_eq!(schema_field(&nodes, "Account.id").detail, "number");
+    assert_eq!(schema_field(&nodes, "Account.email").detail, "string");
+    assert_absent(&nodes, "Account.password_hash");
+}
+
+#[test]
+fn avro_default_null_does_not_add_nullability() {
+    let src = r##"{
+  "type": "record",
+  "name": "Note",
+  "doc": "A note",
+  "aliases": ["OldNote"],
+  "fields": [
+    { "name": "body", "type": "string", "default": null, "doc": "ignored" },
+    { "name": "title", "type": ["null", "string"], "default": null },
+    { "name": "count", "type": "int", "default": 0 }
+  ]
+}"##;
+    let nodes = extract_file("schemas/note.avsc", src);
+    assert_eq!(schema_field(&nodes, "Note.body").detail, "string");
+    assert_eq!(schema_field(&nodes, "Note.title").detail, "string | null");
+    assert_eq!(schema_field(&nodes, "Note.count").detail, "number");
+}
+
+#[test]
+fn avro_enum_fixed_array_and_map_fields() {
+    let src = r##"{
+  "type": "record",
+  "name": "Payload",
+  "fields": [
+    { "name": "status", "type": { "type": "enum", "name": "Status", "symbols": ["A", "B"] } },
+    { "name": "hash", "type": { "type": "fixed", "name": "MD5", "size": 16 } },
+    { "name": "tags", "type": { "type": "array", "items": "string" } },
+    { "name": "attrs", "type": { "type": "map", "values": "string" } }
+  ]
+}"##;
+    let nodes = extract_file("schemas/payload.avsc", src);
+    assert_eq!(schema_field(&nodes, "Payload.status").detail, "string");
+    assert_eq!(schema_field(&nodes, "Payload.hash").detail, "string");
+    assert_eq!(schema_field(&nodes, "Payload.tags").detail, "unknown[]");
+    assert_eq!(schema_field(&nodes, "Payload.attrs").detail, "object");
+}
+
+#[test]
+fn avro_unnamed_root_and_malformed_inputs_are_safe() {
+    let nodes = extract_file("schemas/broken.avsc", r#"{"type":"record"}"#);
+    assert_eq!(schema_field(&nodes, "broken").shape, "schema");
+    assert_eq!(schema_field(&nodes, "broken").detail, "object");
+
+    let malformed = [
+        "",
+        "{",
+        "[]",
+        "null",
+        "{\"type\":\"record\",\"name\":\"Bad\",\"fields\":\"not-an-array\"}",
+        "{\"type\":\"record\",\"name\":\"Bad2\",\"fields\":[null,1,{\"type\":\"string\"},{\"name\":42,\"type\":\"string\"},{\"name\":\"ok\"}]}",
+        "{\"type\":\"record\",\"name\":\"Bad3\",\"fields\":[{\"name\":\"u\",\"type\":[]},{\"name\":\"weird\",\"type\":{\"type\":\"long\",\"logicalType\":\"custom-thing\"}}]}",
+        "{\"type\":\"record\",\"name\":\"Bad4\",\"fields\":[{\"name\":\"n\",\"type\":\"string\"},{\"name\":\"n\",\"type\":\"long\"}]}",
+    ];
+    for input in malformed {
+        let nodes = extract_file("schemas/broken.avsc", input);
+        assert!(nodes.iter().all(|n| n.lang == "avro"));
+    }
+
+    let bad2 = extract_file("schemas/bad.avsc", malformed[5]);
+    assert_eq!(schema_field(&bad2, "Bad2.ok").detail, "unknown");
+
+    let bad3 = extract_file("schemas/bad.avsc", malformed[6]);
+    assert_eq!(schema_field(&bad3, "Bad3.u").detail, "unknown");
+    assert_eq!(schema_field(&bad3, "Bad3.weird").detail, "number");
+
+    let bad4 = extract_file("schemas/bad.avsc", malformed[7]);
+    assert_eq!(schema_field(&bad4, "Bad4.n").detail, "string");
+    let n_count = bad4
+        .iter()
+        .filter(|n| n.kind == NodeKind::JsonField && n.name == "Bad4.n")
+        .count();
+    assert_eq!(n_count, 1);
+
+    let deep = format!(
+        "{{\"type\":\"record\",\"name\":\"Deep\",\"fields\":{}",
+        "[".repeat(200)
+    );
+    let _ = extract_file("schemas/deep.avsc", &deep);
+    let deep_objects = format!(
+        "{}{}",
+        "{\"type\":\"record\",\"fields\":[".repeat(80),
+        "]}}".repeat(80)
+    );
+    let _ = extract_file("schemas/deep.avsc", &deep_objects);
+}
