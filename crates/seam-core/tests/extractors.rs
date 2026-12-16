@@ -8367,3 +8367,322 @@ fn sql_malformed_and_truncated_ddl_never_panics() {
         .iter()
         .any(|n| n.kind == NodeKind::Column && n.name == "tábl.côl"));
 }
+
+// ---------------------------------------------------------------------------
+// Phase 9: examples/polyglot-commerce end-to-end fixture
+// ---------------------------------------------------------------------------
+
+#[test]
+fn polyglot_commerce_example_end_to_end_drift_verification() {
+    use seam_core::diff;
+    use seam_core::ir::MismatchKind;
+
+    let proto_nodes = extract_file(
+        "proto/orders.proto",
+        include_str!("../../../examples/polyglot-commerce/proto/orders.proto"),
+    );
+    let migration1_nodes = extract_file(
+        "db/migrations/001_orders.sql",
+        include_str!("../../../examples/polyglot-commerce/db/migrations/001_orders.sql"),
+    );
+    let migration2_nodes = extract_file(
+        "db/migrations/002_add_currency.sql",
+        include_str!("../../../examples/polyglot-commerce/db/migrations/002_add_currency.sql"),
+    );
+    let rust_nodes = extract_file(
+        "rust-service/src/models.rs",
+        include_str!("../../../examples/polyglot-commerce/rust-service/src/models.rs"),
+    );
+    let py_nodes = extract_file(
+        "python-worker/models.py",
+        include_str!("../../../examples/polyglot-commerce/python-worker/models.py"),
+    );
+    let go_nodes = extract_file(
+        "go-gateway/types.go",
+        include_str!("../../../examples/polyglot-commerce/go-gateway/types.go"),
+    );
+    let ts_nodes = extract_file(
+        "frontend/src/schemas.ts",
+        include_str!("../../../examples/polyglot-commerce/frontend/src/schemas.ts"),
+    );
+    let env_nodes = extract_file(
+        ".env.example",
+        include_str!("../../../examples/polyglot-commerce/.env.example"),
+    );
+
+    // --- Matching entities across the polyglot stack -----------------------
+    // Protobuf contract
+    assert_eq!(proto_field(&proto_nodes, "Order").shape, "message");
+    assert_eq!(proto_field(&proto_nodes, "Order.id").detail, "string");
+    assert_eq!(
+        proto_field(&proto_nodes, "Order.total_amount").detail,
+        "number"
+    );
+    assert_eq!(
+        proto_field(&proto_nodes, "Order.coupon_code").detail,
+        "string | null"
+    );
+    assert_eq!(
+        proto_field(&proto_nodes, "Order.total_cents").detail,
+        "number"
+    );
+    assert_eq!(proto_field(&proto_nodes, "Order.currency").detail, "string");
+    assert_eq!(
+        proto_field(&proto_nodes, "Order.items").detail,
+        "OrderItem[]"
+    );
+    assert_eq!(
+        proto_field(&proto_nodes, "OrderItem.unit_price_cents").detail,
+        "number"
+    );
+
+    // SQL migrations (Phase 8 DDL features)
+    let mut sql_nodes = migration1_nodes.clone();
+    sql_nodes.extend(migration2_nodes.iter().cloned());
+    let status_enum = sql_enum_node(&sql_nodes, "order_status", "enum");
+    assert_eq!(status_enum.detail, "pending|paid|shipped|cancelled");
+    assert_eq!(
+        sql_enum_node(&sql_nodes, "order_status.pending", "order_status").detail,
+        "enum_value"
+    );
+    for (col, detail) in [
+        ("orders.id", "UUID PRIMARY KEY"),
+        ("orders.customer_email", "TEXT NOT NULL"),
+        ("orders.status", "order_status NOT NULL DEFAULT 'pending'"),
+        ("orders.total_amount", "BIGINT NOT NULL"),
+        ("orders.coupon_code", "TEXT"),
+        ("orders.total_cents", "BIGINT NOT NULL"),
+        ("orders.currency", "CHAR(3) NOT NULL DEFAULT 'USD'"),
+        (
+            "order_items.order_id",
+            "UUID NOT NULL REFERENCES orders(id) ON DELETE CASCADE",
+        ),
+        ("order_items.sku", "TEXT NOT NULL"),
+        ("order_items.quantity", "INTEGER NOT NULL"),
+        ("order_items.unit_price_cents", "BIGINT NOT NULL"),
+    ] {
+        let node = column_node(&sql_nodes, col);
+        assert_eq!(node.shape, "present", "{col}");
+        assert_eq!(node.detail, detail, "{col}");
+    }
+    let item_columns = sql_nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Column && n.name.starts_with("order_items."))
+        .count();
+    assert_eq!(
+        item_columns, 5,
+        "composite UNIQUE constraint must not emit columns: {sql_nodes:?}"
+    );
+    assert!(!sql_nodes
+        .iter()
+        .any(|n| n.kind == NodeKind::Column && n.name.to_lowercase().contains("unique")));
+
+    // Rust service
+    assert_eq!(rust_field(&rust_nodes, "Order.id").detail, "String");
+    assert_eq!(rust_field(&rust_nodes, "Order.total_amount").detail, "i64");
+    assert_eq!(
+        rust_field(&rust_nodes, "Order.coupon_code").detail,
+        "Option<String>"
+    );
+    assert_eq!(rust_field(&rust_nodes, "Order.total_cents").detail, "i64");
+    assert_eq!(
+        rust_field(&rust_nodes, "Order.items").detail,
+        "Vec<OrderItem>"
+    );
+    assert_eq!(rust_field(&rust_nodes, "OrderItem.quantity").detail, "i32");
+    assert!(rust_nodes
+        .iter()
+        .any(|n| n.kind == NodeKind::EnvRead && n.name == "DATABASE_URL"));
+
+    // Python worker
+    let py_field = |name: &str| {
+        py_nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::JsonField && n.name == name)
+            .unwrap_or_else(|| panic!("missing Python field {name}: {py_nodes:?}"))
+    };
+    assert_eq!(py_field("Order.id").detail, "str");
+    assert_eq!(py_field("Order.total_amount").detail, "int");
+    assert_eq!(py_field("Order.coupon_code").detail, "Optional[str]");
+    assert_eq!(py_field("Order.total_cents").detail, "int");
+    assert_eq!(py_field("Order.items").detail, "list[OrderItem]");
+    assert_eq!(py_field("OrderItem.unit_price_cents").detail, "int");
+    assert!(py_nodes
+        .iter()
+        .any(|n| n.kind == NodeKind::EnvRead && n.name == "REDIS_URL"));
+
+    // Go gateway
+    assert_eq!(go_field(&go_nodes, "Order.id").detail, "string");
+    assert_eq!(go_field(&go_nodes, "Order.total_amount").detail, "int64");
+    assert_eq!(go_field(&go_nodes, "Order.coupon_code").detail, "*string");
+    assert_eq!(go_field(&go_nodes, "Order.total_cents").detail, "int64");
+    assert_eq!(go_field(&go_nodes, "Order.items").detail, "[]OrderItem");
+    assert_eq!(
+        go_field(&go_nodes, "OrderItem.unit_price_cents").detail,
+        "int64"
+    );
+    for key in ["ORDER_QUEUE", "PORT"] {
+        assert!(
+            go_nodes
+                .iter()
+                .any(|n| n.kind == NodeKind::EnvRead && n.name == key),
+            "missing Go env read {key}"
+        );
+    }
+
+    // Frontend Zod schemas
+    assert_eq!(runtime_field(&ts_nodes, "Order").shape, "zod");
+    assert_eq!(runtime_field(&ts_nodes, "OrderItem").shape, "zod");
+    assert_eq!(runtime_field(&ts_nodes, "Order.id").detail, "string");
+    assert_eq!(
+        runtime_field(&ts_nodes, "Order.customer_email").detail,
+        "string"
+    );
+    assert_eq!(runtime_field(&ts_nodes, "Order.total").detail, "number");
+    assert_eq!(
+        runtime_field(&ts_nodes, "Order.coupon_code").detail,
+        "string"
+    );
+    assert_eq!(
+        runtime_field(&ts_nodes, "Order.total_cents").detail,
+        "string"
+    );
+    assert_eq!(runtime_field(&ts_nodes, "Order.currency").detail, "string");
+    assert_eq!(runtime_field(&ts_nodes, "Order.items").detail, "unknown[]");
+    assert_eq!(
+        runtime_field(&ts_nodes, "OrderItem.unit_price_cents").detail,
+        "number"
+    );
+
+    // Environment contract
+    let env_keys: Vec<&str> = env_nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::EnvKey)
+        .map(|n| n.name.as_str())
+        .collect();
+    assert_eq!(
+        env_keys,
+        vec!["DATABASE_URL", "REDIS_URL", "ORDER_QUEUE", "PORT"]
+    );
+
+    // Deliberate drift #2 (nullability mismatch): preserved in raw details
+    // across proto/Go/Rust/Python vs the non-nullable frontend schema. The
+    // canonical diff compares base types only, so this drift is verified at
+    // the IR-detail level.
+    assert_eq!(go_field(&go_nodes, "Order.coupon_code").detail, "*string");
+    assert!(rust_field(&rust_nodes, "Order.coupon_code")
+        .detail
+        .starts_with("Option<"));
+    assert!(py_field("Order.coupon_code")
+        .detail
+        .starts_with("Optional["));
+    assert_eq!(
+        proto_field(&proto_nodes, "Order.coupon_code").detail,
+        "string | null"
+    );
+    assert_eq!(
+        runtime_field(&ts_nodes, "Order.coupon_code").detail,
+        "string"
+    );
+    assert_eq!(column_node(&sql_nodes, "orders.coupon_code").detail, "TEXT");
+    assert!(!column_node(&sql_nodes, "orders.coupon_code")
+        .detail
+        .to_uppercase()
+        .contains("NOT NULL"));
+
+    // --- Machine-verifiable drifts -----------------------------------------
+    let mut nodes = Vec::new();
+    for set in [
+        &proto_nodes,
+        &migration1_nodes,
+        &migration2_nodes,
+        &rust_nodes,
+        &py_nodes,
+        &go_nodes,
+        &ts_nodes,
+        &env_nodes,
+    ] {
+        nodes.extend(set.iter().cloned());
+    }
+
+    let mismatches = diff::verify(&nodes);
+    assert_eq!(
+        mismatches.len(),
+        3,
+        "expected exactly the recorded cross-boundary mismatches (the
+         nullability drift is not yet representable in CanonicalType): {mismatches:#?}"
+    );
+
+    // Deliberate drift #1 (renamed field): frontend still expects `total`
+    // while the contract/backends renamed it to `total_amount`.
+    let field_removed: Vec<_> = mismatches
+        .iter()
+        .filter(|m| m.kind == MismatchKind::FieldRemoved)
+        .collect();
+    assert_eq!(field_removed.len(), 1, "mismatches: {mismatches:#?}");
+    assert_eq!(field_removed[0].severity, Severity::Error);
+    assert!(
+        field_removed[0].message.contains("Order.total"),
+        "unexpected message: {}",
+        field_removed[0].message
+    );
+    assert_eq!(
+        field_removed[0].consumer.as_ref().map(|r| r.file.as_str()),
+        Some("frontend/src/schemas.ts")
+    );
+    let rust_order = rust_nodes
+        .iter()
+        .find(|n| n.kind == NodeKind::JsonField && n.name == "Order.total_amount")
+        .unwrap();
+    assert_eq!(rust_order.shape, "Order");
+    assert!(proto_nodes.iter().any(|n| n.name == "Order.total_amount"));
+    assert!(sql_nodes
+        .iter()
+        .any(|n| n.kind == NodeKind::Column && n.name == "orders.total_amount"));
+
+    // Deliberate drift #3 (missing env var): STRIPE_API_KEY is read by the Rust
+    // service but absent from .env.example.
+    let missing_env: Vec<_> = mismatches
+        .iter()
+        .filter(|m| m.kind == MismatchKind::MissingEnvKey)
+        .collect();
+    assert_eq!(missing_env.len(), 1, "mismatches: {mismatches:#?}");
+    assert_eq!(missing_env[0].severity, Severity::Error);
+    assert!(
+        missing_env[0].message.contains("STRIPE_API_KEY"),
+        "unexpected message: {}",
+        missing_env[0].message
+    );
+
+    // Deliberate drift #4 (type mismatch): total_cents is integer cents across
+    // the backends/DB/proto, but the frontend schema types it as a string.
+    let type_drift: Vec<_> = mismatches
+        .iter()
+        .filter(|m| m.kind == MismatchKind::TypeMismatch)
+        .collect();
+    assert_eq!(type_drift.len(), 1, "mismatches: {mismatches:#?}");
+    assert_eq!(type_drift[0].severity, Severity::Warning);
+    assert!(
+        type_drift[0].message.contains("Order.total_cents"),
+        "unexpected message: {}",
+        type_drift[0].message
+    );
+    assert!(
+        type_drift[0].message.contains("int64") && type_drift[0].message.contains("string"),
+        "unexpected message: {}",
+        type_drift[0].message
+    );
+
+    // Everything else lines up: no column drift, no missing endpoints, no
+    // orphan env keys.
+    for kind in [
+        MismatchKind::SchemaColumnDrift,
+        MismatchKind::MissingEndpoint,
+        MismatchKind::OrphanEnvVar,
+    ] {
+        assert!(
+            !mismatches.iter().any(|m| m.kind == kind),
+            "unexpected {kind:?}: {mismatches:#?}"
+        );
+    }
+}
