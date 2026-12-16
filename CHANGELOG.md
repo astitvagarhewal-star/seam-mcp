@@ -8,6 +8,10 @@ All notable changes to seam-mcp are documented here. Format follows
 
 ### Changed
 
+- Production hardening finalization:
+  - Updated `.gitignore` to exclude `brag-output/`, `brag-output-*/`, `*.mp4`, `node_modules/`, and `*.sqlite*` patterns
+  - Cleaned duplicate build artifacts in `brag-output-2026-12-15-171721/` and `brag-output/work/node_modules/`
+  - UTF-8 stdin handling: hook exits 0 with empty stdout on invalid UTF-8 (verified by `hook_command_invalid_utf8_stdin_exits_zero` test)
 - **Production hardening pass** across the workspace:
   - `SeamError` (thiserror) in seam-core replaces `anyhow` + all `unwrap()`/`expect()`/`panic!`
     in library and server paths; MCP tools map it into structured error responses with a
@@ -32,6 +36,7 @@ All notable changes to seam-mcp are documented here. Format follows
 
 ### Added
 
+- Regression test for shared-type false positive detection (`packages/shared/` patterns)
 - Tests: `.env` values never persisted/leaked (raw db byte scan), path-escape rejection,
   >1MB skip, concurrent hook+verify without lock errors (`crates/seam-mcp/tests/hardening.rs`);
   `CanonicalType` normalization + extractor registry coverage

@@ -1,5 +1,10 @@
 /target
 /.seam
 /dist
-*.db
+brag-output/
+brag-output-*/
+*.mp4
+node_modules/
 .DS_Store
+*.db
+*.sqlite*
