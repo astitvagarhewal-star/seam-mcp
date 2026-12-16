@@ -617,9 +617,10 @@ impl Nullability {
                     Nullability::Required
                 }
             }
-            "typescript" | "ts" | "js" => {
+            "typescript" | "ts" | "js" | "proto" => {
                 let t = ty.trim();
-                // Union with null/undefined is optional
+                // Union with null/undefined is optional (Protobuf optional/oneof
+                // fields are normalized to `T | null` by the extractor)
                 if t.contains("| null") || t.contains("| undefined") || t.starts_with("?") {
                     Nullability::Optional
                 } else {
