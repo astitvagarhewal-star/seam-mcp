@@ -300,8 +300,29 @@ impl Store {
         let stale: Vec<String> = tracked.difference(current_files).cloned().collect();
 
         for path in stale {
-            tracing::debug!(file = %path, "purging stale index entry (deleted/renamed file)");
-            self.remove_file(&path)?;
+            // Defense in depth: verify the path stays within workspace root before removal.
+            // Canonicalize resolves .. and symlinks to prevent path traversal attacks.
+            let should_purge = match std::fs::canonicalize(self.root.join(&path)) {
+                Ok(abs_path) if abs_path.starts_with(&self.root) => true,
+                Ok(_) => {
+                    tracing::warn!(path = %path, "skipping purge: path resolves outside workspace root");
+                    false
+                }
+                Err(_) => {
+                    // File doesn't exist on disk (only in DB): check if path stays in root
+                    // Use simple join since we can't canonicalize a non-existent file
+                    let joined = self.root.join(&path);
+                    if !joined.starts_with(&self.root) {
+                        tracing::warn!(path = %path, "skipping purge: path would escape workspace root");
+                    }
+                    joined.starts_with(&self.root)
+                }
+            };
+
+            if should_purge {
+                tracing::debug!(file = %path, "purging stale index entry (deleted/renamed file)");
+                self.remove_file(&path)?;
+            }
         }
 
         Ok(())
