@@ -1,6 +1,6 @@
 {
   "name": "seam-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Detects cross-boundary wire-contract drift (API↔frontend, schema↔SQL, env↔code) across full-stack repos in under 30ms, right inside the coding agent's loop. MCP tools + PostToolUse hook + seam-guard skill.",
   "author": {
     "name": "seam-mcp contributors"

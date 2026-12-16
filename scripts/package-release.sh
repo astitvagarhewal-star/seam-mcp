@@ -4,20 +4,23 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${1:-0.1.0}"
+VERSION="${1:-$(grep '^version = ' "$ROOT/Cargo.toml" | head -1 | sed 's/version = "\(.*\)"/\1/')}"
 TARGET="${2:-$(rustc -vV | sed -n 's/^host: //p')}"
-OS="${TARGET##*-}"                     # e.g. linux-gnu -> gnu... derive below
-
-case "$TARGET" in
-  *-linux-*)  OS=linux ;;
-  *-darwin*)  OS=macos ;;
-  *-windows*) OS=windows ;;
-  *)          OS="$TARGET" ;;
-esac
 ARCH="${TARGET%%-*}"
+
+case "${TARGET##*-}" in
+  linux*)  OS=linux ;;
+  darwin*) OS=macos ;;
+  windows*) OS=windows ;;
+  *)       OS="${TARGET##*-}" ;;
+esac
 NAME="seam-mcp-${OS}-${ARCH}"
 
-cargo build --release --manifest-path "$ROOT/Cargo.toml"
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+
+cargo build --release --locked --manifest-path "$ROOT/Cargo.toml"
+mkdir -p "$ROOT/dist"
+cp "$TARGET_DIR/release/seam-mcp" "$ROOT/dist/$NAME"
 mkdir -p "$ROOT/dist"
 cp "$ROOT/target/release/seam-mcp" "$ROOT/dist/$NAME"
 chmod +x "$ROOT/dist/$NAME"

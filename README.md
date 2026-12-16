@@ -6,6 +6,46 @@ A single-binary Rust MCP server, CLI, and agent skill suite that detects cross-b
 
 > **Try it on Glama** — Browse [`seam-mcp` on Glama](https://glama.ai/mcp/servers/astitvagarhewal-star/seam-mcp) to review its tools and quality score, or test it online with the [MCP Inspector](https://glama.ai/mcp/inspector) before installing it locally.
 
+## Install
+
+### Claude Code Plugin
+
+```bash
+claude plugin marketplace add astitvagarhewal-star/seam-mcp
+claude plugin install seam-mcp
+```
+
+Verify with `claude mcp list` or `/mcp`.
+
+### MCP Server / `.mcp.json`
+
+```json
+{
+  "mcpServers": {
+    "seam-mcp": {
+      "command": "seam-mcp",
+      "args": ["serve"]
+    }
+  }
+}
+```
+
+Add to `.mcp.json` (project) or Claude Code's global settings.
+
+### Cargo / Prebuilt Binary
+
+```bash
+# Install from source
+cargo install --git https://github.com/astitvagarhewal-star/seam-mcp seam-mcp
+
+# Or download a prebuilt binary
+curl -L https://github.com/astitvagarhewal-star/seam-mcp/releases/latest/download/seam-mcp-$(uname -s)-$(uname -m).tar.gz \
+  | tar -xz seam-mcp -C ~/.local/bin
+
+# Verify
+seam-mcp --version
+```
+
 ## Prerequisites
 
 `seam-mcp` runs locally over `stdio` with zero cloud dependencies or external API keys.

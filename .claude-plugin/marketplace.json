@@ -9,7 +9,7 @@
       "name": "seam-mcp",
       "source": "./",
       "description": "Rust MCP server + hook + skill that catches renamed API fields, missing endpoints, dropped SQL columns, and missing env vars the moment an edit breaks them.",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "license": "MIT"
     }
   ]
