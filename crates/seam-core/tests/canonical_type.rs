@@ -476,3 +476,66 @@ type User {
     assert_eq!(canonical("User.tags"), CanonicalType::Array);
     assert_eq!(canonical("User.address"), CanonicalType::Unknown);
 }
+
+#[test]
+fn go_extractor_details_normalize_with_from_go() {
+    use seam_core::extract::extract_file;
+    use seam_core::ir::NodeKind;
+
+    let src = r#"
+package models
+
+import (
+    "database/sql"
+    "encoding/json"
+    "github.com/google/uuid"
+    "github.com/jackc/pgx/v5/pgtype"
+)
+
+type Row struct {
+    ID       uuid.UUID      `json:"id"`
+    Name     string         `json:"name"`
+    Nick     sql.NullString `json:"nick"`
+    Count    pgtype.Int4    `json:"count"`
+    Active   *bool          `json:"active"`
+    Meta     json.RawMessage `json:"meta"`
+    Amount   pgtype.Numeric `json:"amount"`
+}
+"#;
+    let nodes = extract_file("models/row.go", src);
+    let detail = |name: &str| -> &str {
+        &nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::JsonField && n.name == name)
+            .unwrap_or_else(|| panic!("missing {name}"))
+            .detail
+    };
+    assert_eq!(
+        CanonicalType::from_go(detail("Row.id")),
+        CanonicalType::String
+    );
+    assert_eq!(
+        CanonicalType::from_go(detail("Row.name")),
+        CanonicalType::String
+    );
+    assert_eq!(
+        CanonicalType::from_go(detail("Row.nick")),
+        CanonicalType::String
+    );
+    assert_eq!(
+        CanonicalType::from_go(detail("Row.count")),
+        CanonicalType::Number
+    );
+    assert_eq!(
+        CanonicalType::from_go(detail("Row.active")),
+        CanonicalType::Boolean
+    );
+    assert_eq!(
+        CanonicalType::from_go(detail("Row.meta")),
+        CanonicalType::String
+    );
+    assert_eq!(
+        CanonicalType::from_go(detail("Row.amount")),
+        CanonicalType::Number
+    );
+}
