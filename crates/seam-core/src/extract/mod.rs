@@ -5,17 +5,18 @@
 //! follows one consistent interface. Adding a language = one impl + one match
 //! arm + tests in `crates/seam-core/tests/extractors.rs`.
 //!
-//! Format-only extractors (GraphQL SDL, OpenAPI/Swagger documents) are not tied
-//! to a [`Lang`] variant because their file extensions (`.graphql`, `.gql`,
-//! `openapi.json`, `swagger.yaml`, ...) are not part of the language enum. They
-//! are dispatched by path/content before the language table, which keeps
-//! `index.rs` untouched.
+//! Format-only extractors (GraphQL SDL, OpenAPI/Swagger documents, Protobuf
+//! schemas) are not tied to a [`Lang`] variant because their file extensions
+//! (`.graphql`, `.gql`, `openapi.json`, `swagger.yaml`, `.proto`) are not part
+//! of the language enum. They are dispatched by path/content before the
+//! language table, which keeps `index.rs` untouched.
 
 pub mod env;
 pub mod go;
 pub mod graphql;
 pub mod openapi;
 pub mod prisma;
+pub mod proto;
 pub mod python;
 pub mod rust;
 pub mod sql;
@@ -66,6 +67,10 @@ pub fn extract_file(rel: &str, text: &str) -> Vec<ContractNode> {
     // a docker-compose file by the env extractor.
     if graphql::handles(rel) {
         graphql::extract(rel, text, &mut out);
+        return out;
+    }
+    if proto::handles(rel) {
+        proto::extract(rel, text, &mut out);
         return out;
     }
     if openapi::handles(rel, text) {

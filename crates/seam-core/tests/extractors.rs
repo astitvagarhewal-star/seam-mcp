@@ -2568,3 +2568,382 @@ CREATE TABLE users (
     assert_eq!(line("users.email"), Some(4));
     assert_eq!(line("users.name"), Some(5));
 }
+
+// ---------------------------------------------------------------------------
+// Protobuf schema extractor
+// ---------------------------------------------------------------------------
+
+fn proto_field<'a>(
+    nodes: &'a [seam_core::ir::ContractNode],
+    name: &str,
+) -> &'a seam_core::ir::ContractNode {
+    nodes
+        .iter()
+        .find(|n| n.kind == NodeKind::JsonField && n.name == name)
+        .unwrap_or_else(|| {
+            panic!(
+                "missing Protobuf node `{name}`; got: {:?}",
+                nodes.iter().map(|n| &n.name).collect::<Vec<_>>()
+            )
+        })
+}
+
+#[test]
+fn proto_scalar_types_map_to_canonical_ir() {
+    let src = r##"
+syntax = "proto3";
+package demo;
+
+message User {
+  string id = 1;
+  bytes avatar = 2;
+  bool active = 3;
+  int32 age = 4;
+  int64 score = 5;
+  uint32 levels = 6;
+  uint64 views = 7;
+  sint32 delta = 8;
+  sint64 big = 9;
+  fixed32 f32 = 10;
+  fixed64 f64 = 11;
+  float ratio = 12;
+  double precise = 13;
+}
+"##;
+    let nodes = extract_file("proto/user.proto", src);
+    assert_eq!(proto_field(&nodes, "User").shape, "message");
+    for (field, detail) in [
+        ("User.id", "string"),
+        ("User.avatar", "string"),
+        ("User.active", "boolean"),
+        ("User.age", "number"),
+        ("User.score", "number"),
+        ("User.levels", "number"),
+        ("User.views", "number"),
+        ("User.delta", "number"),
+        ("User.big", "number"),
+        ("User.f32", "number"),
+        ("User.f64", "number"),
+        ("User.ratio", "number"),
+        ("User.precise", "number"),
+    ] {
+        assert_eq!(proto_field(&nodes, field).detail, detail, "field {field}");
+    }
+    assert!(nodes.iter().all(|n| n.lang == "proto"));
+}
+
+#[test]
+fn proto2_required_optional_and_repeated_labels() {
+    let src = r##"
+syntax = "proto2";
+message Legacy {
+  required string id = 1;
+  optional string nickname = 2;
+  repeated string tags = 3;
+}
+"##;
+    let nodes = extract_file("legacy.proto", src);
+    assert_eq!(proto_field(&nodes, "Legacy.id").detail, "string");
+    assert_eq!(proto_field(&nodes, "Legacy.nickname").detail, "string | null");
+    assert_eq!(proto_field(&nodes, "Legacy.tags").detail, "unknown[]");
+}
+
+#[test]
+fn proto_repeated_custom_types_become_arrays() {
+    let src = r##"
+syntax = "proto3";
+message Order {
+  repeated Line lines = 1;
+  repeated Status statuses = 2;
+}
+"##;
+    let nodes = extract_file("order.proto", src);
+    assert_eq!(proto_field(&nodes, "Order.lines").detail, "Line[]");
+    assert_eq!(proto_field(&nodes, "Order.statuses").detail, "Status[]");
+}
+
+#[test]
+fn proto_map_fields_extract_as_objects() {
+    let src = r##"
+syntax = "proto3";
+message Metrics {
+  map<string, int64> counters = 1;
+  map<string, Line> lines = 2;
+  map<int32, bool> flags = 3 [deprecated = true];
+}
+"##;
+    let nodes = extract_file("metrics.proto", src);
+    assert_eq!(proto_field(&nodes, "Metrics.counters").detail, "object");
+    assert_eq!(proto_field(&nodes, "Metrics.lines").detail, "object");
+    assert_eq!(proto_field(&nodes, "Metrics.flags").detail, "object");
+}
+
+#[test]
+fn proto_nested_messages_are_qualified() {
+    let src = r##"
+syntax = "proto3";
+message Outer {
+  message Inner {
+    string value = 1;
+  }
+  message Deeper {
+    message Leaf {
+      bool ok = 1;
+    }
+  }
+  Inner inner = 1;
+}
+"##;
+    let nodes = extract_file("nested.proto", src);
+    assert_eq!(proto_field(&nodes, "Outer").shape, "message");
+    assert_eq!(proto_field(&nodes, "Outer.Inner").shape, "message");
+    assert_eq!(proto_field(&nodes, "Outer.Inner.value").detail, "string");
+    assert_eq!(proto_field(&nodes, "Outer.inner").detail, "Inner");
+    assert_eq!(proto_field(&nodes, "Outer.Deeper.Leaf").shape, "message");
+    assert_eq!(
+        proto_field(&nodes, "Outer.Deeper.Leaf.ok").detail,
+        "boolean"
+    );
+}
+
+#[test]
+fn proto_enums_and_enum_references() {
+    let src = r##"
+syntax = "proto3";
+enum Status {
+  UNKNOWN = 0;
+  ACTIVE = 1;
+  BANNED = 2;
+}
+message User {
+  Status status = 1;
+}
+"##;
+    let nodes = extract_file("status.proto", src);
+    let status = proto_field(&nodes, "Status");
+    assert_eq!(status.shape, "enum");
+    assert_eq!(status.detail, "UNKNOWN|ACTIVE|BANNED");
+    assert_eq!(proto_field(&nodes, "Status.ACTIVE").detail, "enum_value");
+    assert_eq!(proto_field(&nodes, "User.status").detail, "Status");
+}
+
+#[test]
+fn proto_nested_enum_is_qualified() {
+    let src = r##"
+syntax = "proto3";
+message User {
+  enum Role {
+    ADMIN = 0;
+    USER = 1;
+  }
+  Role role = 1;
+}
+"##;
+    let nodes = extract_file("nested_enum.proto", src);
+    assert_eq!(proto_field(&nodes, "User.Role").shape, "enum");
+    assert_eq!(proto_field(&nodes, "User.Role").detail, "ADMIN|USER");
+    assert_eq!(proto_field(&nodes, "User.Role.USER").detail, "enum_value");
+    assert_eq!(proto_field(&nodes, "User.role").detail, "Role");
+}
+
+#[test]
+fn proto_oneof_groups_and_members() {
+    let src = r##"
+syntax = "proto3";
+message Contact {
+  oneof channel {
+    option (custom.option) = true;
+    string email = 1;
+    string phone = 2;
+    reserved 3;
+  }
+}
+"##;
+    let nodes = extract_file("oneof.proto", src);
+    let group = proto_field(&nodes, "Contact.channel");
+    assert_eq!(group.shape, "oneof");
+    assert_eq!(group.detail, "email|phone");
+    assert_eq!(proto_field(&nodes, "Contact.email").detail, "string | null");
+    assert_eq!(proto_field(&nodes, "Contact.phone").detail, "string | null");
+    assert!(!nodes.iter().any(|n| n.name.contains("custom")));
+}
+
+#[test]
+fn proto_comments_are_ignored() {
+    let src = r##"
+// message Fake { string id = 1; }
+/* message AlsoFake { string id = 1; } */
+syntax = "proto3";
+message Real {
+  string id = 1; // string not_a_field = 2;
+  /* string hidden = 3; */
+  string email = 4;
+}
+"##;
+    let nodes = extract_file("comments.proto", src);
+    let names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+    assert!(names.contains(&"Real.id"), "names: {names:?}");
+    assert!(names.contains(&"Real.email"), "names: {names:?}");
+    for leaked in ["Fake", "AlsoFake", "not_a_field", "hidden"] {
+        assert!(
+            !nodes.iter().any(|n| n.name.contains(leaked)),
+            "`{leaked}` leaked into nodes: {names:?}"
+        );
+    }
+}
+
+#[test]
+fn proto_seam_ignore_suppresses_fields() {
+    let src = r##"
+syntax = "proto3";
+message User {
+  string id = 1;
+  string password_hash = 2; // seam-ignore
+  // seam-ignore
+  string token = 3;
+  string email = 4;
+}
+"##;
+    let nodes = extract_file("private.proto", src);
+    assert!(nodes.iter().any(|n| n.name == "User.id"));
+    assert!(nodes.iter().any(|n| n.name == "User.email"));
+    assert!(
+        !nodes.iter().any(|n| n.name == "User.password_hash"),
+        "inline seam-ignore must suppress the field"
+    );
+    assert!(
+        !nodes.iter().any(|n| n.name == "User.token"),
+        "standalone seam-ignore must suppress the next line"
+    );
+}
+
+#[test]
+fn proto_well_known_types_map_to_canonical_ir() {
+    let src = r##"
+syntax = "proto3";
+message Event {
+  google.protobuf.Timestamp occurred_at = 1;
+  google.protobuf.Struct payload = 2;
+  google.protobuf.Any data = 3;
+  google.protobuf.StringValue nickname = 4;
+  google.protobuf.Int64Value count = 5;
+  google.protobuf.BoolValue enabled = 6;
+  google.protobuf.ListValue items = 7;
+  google.protobuf.Duration elapsed = 8;
+}
+"##;
+    let nodes = extract_file("well_known.proto", src);
+    let detail = |name: &str| proto_field(&nodes, name).detail.as_str();
+    assert_eq!(detail("Event.occurred_at"), "string");
+    assert_eq!(detail("Event.payload"), "object");
+    assert_eq!(detail("Event.data"), "object");
+    assert_eq!(detail("Event.nickname"), "string");
+    assert_eq!(detail("Event.count"), "number");
+    assert_eq!(detail("Event.enabled"), "boolean");
+    assert_eq!(detail("Event.items"), "unknown[]");
+    assert_eq!(detail("Event.elapsed"), "string");
+}
+
+#[test]
+fn proto_services_rpcs_and_imports_are_skipped() {
+    let src = r##"
+syntax = "proto3";
+package shop.v1;
+import "google/protobuf/timestamp.proto";
+option go_package = "shop/v1";
+
+service UserService {
+  rpc GetUser(GetUserRequest) returns (User);
+  rpc ListUsers(ListUsersRequest) returns (ListUsersResponse);
+}
+
+message User {
+  string id = 1;
+}
+"##;
+    let nodes = extract_file("service.proto", src);
+    let names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+    assert!(names.contains(&"User"), "names: {names:?}");
+    assert!(names.contains(&"User.id"), "names: {names:?}");
+    for leaked in ["UserService", "GetUser", "ListUsers", "go_package"] {
+        assert!(
+            !nodes.iter().any(|n| n.name.contains(leaked)),
+            "`{leaked}` leaked into nodes: {names:?}"
+        );
+    }
+}
+
+#[test]
+fn proto_field_options_and_reserved_numbers_are_skipped() {
+    let src = r##"
+syntax = "proto3";
+message User {
+  optional string id = 1 [deprecated = true, json_name = "userId"];
+  reserved 2, 3, 9 to 11;
+  reserved "old_name";
+  string email = 12 [json_name = "emailAddress"];
+}
+"##;
+    let nodes = extract_file("options.proto", src);
+    assert_eq!(
+        proto_field(&nodes, "User.id").detail,
+        "string | null"
+    );
+    assert_eq!(proto_field(&nodes, "User.email").detail, "string");
+    let names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+    for leaked in ["deprecated", "json_name", "reserved", "old_name"] {
+        assert!(
+            !nodes.iter().any(|n| n.name.contains(leaked)),
+            "`{leaked}` leaked into nodes: {names:?}"
+        );
+    }
+}
+
+#[test]
+fn proto_package_qualified_type_references_are_preserved() {
+    let src = r##"
+syntax = "proto3";
+message Order {
+  billing.Address address = 1;
+  .other.Customer customer = 2;
+  repeated billing.Line lines = 3;
+}
+"##;
+    let nodes = extract_file("qualified.proto", src);
+    assert_eq!(
+        proto_field(&nodes, "Order.address").detail,
+        "billing.Address"
+    );
+    assert_eq!(
+        proto_field(&nodes, "Order.customer").detail,
+        "other.Customer"
+    );
+    assert_eq!(proto_field(&nodes, "Order.lines").detail, "billing.Line[]");
+}
+
+#[test]
+fn proto_empty_and_malformed_input_does_not_panic() {
+    assert!(extract_file("empty.proto", "").is_empty());
+    let nodes = extract_file("broken.proto", "message { string = ; }");
+    assert!(nodes.iter().all(|n| n.kind == NodeKind::JsonField));
+}
+
+#[test]
+fn proto_message_and_enum_declarations_can_be_seam_ignored() {
+    let src = r##"
+syntax = "proto3";
+// seam-ignore
+message InternalOnly {
+  string secret = 1;
+}
+message Public {
+  string id = 1;
+}
+"##;
+    let nodes = extract_file("ignored_decl.proto", src);
+    assert!(
+        !nodes.iter().any(|n| n.name == "InternalOnly"),
+        "seam-ignore must suppress the message declaration"
+    );
+    assert!(nodes.iter().any(|n| n.name == "Public"));
+}
