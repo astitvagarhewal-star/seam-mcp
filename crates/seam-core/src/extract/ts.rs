@@ -2,7 +2,7 @@
 //! (JSON field consumers), `process.env.*` reads, and inline SQL strings.
 
 use crate::extract::sql;
-use crate::extract::util::{line_of, run_query, text_of};
+use crate::extract::util::{line_of, run_query, text_of, IgnoreLines};
 use crate::extract::ContractExtractor;
 use crate::index::Lang;
 use crate::ir::{normalize_route_path, ContractNode, NodeKind};
@@ -518,8 +518,9 @@ fn handle_object_type(
     ));
     let mut fields = Vec::new();
     collect_ts_properties(body, bytes, &mut fields);
+    let ignores = IgnoreLines::parse(text);
     for (node, fname, fty) in fields {
-        if fname.is_empty() {
+        if fname.is_empty() || ignores.is_ignored(node.start_position().row as u32 + 1) {
             continue;
         }
         out.push(ContractNode::new(

@@ -3,14 +3,14 @@
 //! (consumers), and inline SQL strings (consumers).
 
 use crate::extract::sql;
-use crate::extract::util::{line_of, run_query, text_of};
+use crate::extract::util::{line_of, run_query, text_of, IgnoreLines};
 use crate::extract::ContractExtractor;
 use crate::index::Lang;
 use crate::ir::{apply_rename_all, normalize_route_path, ContractNode, NodeKind};
 use crate::lazy_re::{group, group_start, LazyRe};
 
 static RE_CLASS: LazyRe =
-    LazyRe::new(r#"(?s)class\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*:\s*\n((?:[ \t]+[^\n]*\n?)+)"#);
+    LazyRe::new(r#"(?s)class\s+([A-Za-z_]\w*)\s*(?:\(([^)]*)\))?\s*:\s*\n((?:[ \t]+[^\n]*\n?)+)"#);
 static RE_FIELD: LazyRe = LazyRe::new(r#"(?m)^\s*([a-z_]\w*)\s*:\s*([A-Za-z_][^\n#]*)"#);
 static RE_ENV_SUB: LazyRe = LazyRe::new(r#"os\.environ\[\s*["']([A-Za-z_]\w*)["']\s*\]"#);
 static RE_ENV_GET: LazyRe = LazyRe::new(r#"os\.environ\.get\(\s*["']([A-Za-z_]\w*)["']"#);
@@ -56,6 +56,19 @@ fn strip_py_string(s: &str) -> String {
     } else {
         q.trim_matches('"').trim_matches('\'').to_string()
     }
+}
+
+/// Whether the `class` at `class_start` is immediately preceded by a
+/// `@dataclass` / `@dataclasses.dataclass` decorator line.
+fn has_dataclass_decorator(text: &str, class_start: usize) -> bool {
+    for line in text[..class_start].lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        return trimmed.starts_with("@dataclass") || trimmed.starts_with("@dataclasses.dataclass");
+    }
+    false
 }
 
 /// Split a Python field annotation line into `(annotation, default)` at the
@@ -170,12 +183,14 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
         }
     });
 
-    // Pydantic models / TypedDicts: class Order(BaseModel): ... field: Type lines
+    // Pydantic models / TypedDicts / dataclasses: class Order(...): ... field: Type lines
+    let ignores = IgnoreLines::parse(text);
     for cap in RE_CLASS.captures_iter(text) {
         let bases = group(&cap, 2);
         if !(bases.contains("BaseModel")
             || bases.contains("TypedDict")
-            || bases.contains("SQLModel"))
+            || bases.contains("SQLModel")
+            || has_dataclass_decorator(text, group_start(&cap, 0)))
         {
             continue;
         }
@@ -205,6 +220,10 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
             String::new(),
         ));
         for f in RE_FIELD.captures_iter(body) {
+            let field_line = line_of(text, group_start(&cap, 3) + group_start(&f, 0));
+            if ignores.is_ignored(field_line) {
+                continue;
+            }
             let field_name = group(&f, 1);
             let rest = group(&f, 2).trim();
             let (annotation, _default) = split_field_default(rest);
@@ -221,7 +240,7 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
                 NodeKind::JsonField,
                 "python",
                 file,
-                line_of(text, group_start(&cap, 3) + group_start(&f, 0)),
+                field_line,
                 format!("{cname}.{wire}"),
                 cname.to_string(),
                 ty,

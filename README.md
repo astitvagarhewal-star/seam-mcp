@@ -238,10 +238,84 @@ All `paths` / `file` / `scope` filters must stay inside the workspace root; trav
 | **Backend Services** | Rust, Python, Go, TypeScript/JavaScript | HTTP routes (Axum attributes + chained routers, Actix `web::resource`, FastAPI/Flask, Go `net/http`/gin/echo, Express, Next.js App Router handlers), JSON DTO fields with Serde/Pydantic rename rules, SQL strings / `sqlx` macros |
 | **Frontend Clients** | TypeScript / JavaScript | `fetch` / `axios` / React Query endpoints, Express routes, Drizzle `pgTable` columns, expected response interfaces/types (including `Readonly<...>`/intersections) |
 | **Data & Schemas** | SQL migrations, Prisma | Tables and columns (`CREATE TABLE`, `ALTER TABLE ADD/DROP/RENAME COLUMN`), column types, `@map`/`@@map`; constraints and Prisma relation fields are ignored |
+| **Schema Contracts** | GraphQL SDL (`.graphql` / `.gql`), OpenAPI 3.x / Swagger 2.0 (`openapi.*` / `swagger.*`, or any JSON/YAML root declaring `openapi`/`swagger`) | `type` / `input` / `interface` / `enum` / `scalar` / `union` members, schema properties with `required` / `nullable` optionality, `$ref` targets and `format` normalization |
 | **Configuration** | `.env` / `.env.example`, `docker-compose*.yml` | Variable key names referenced across backend/frontend/compose boundaries (values omitted; quoted keys, `export`, and inline compose map/list forms supported) |
 | **Env Reads** | Rust, TypeScript/JavaScript, Python, Go | `std::env::var`/`var_os`, `env!`/`option_env!`, `process.env`, `os.getenv`/`os.environ`, `os.Getenv`/`os.LookupEnv` |
 
 JSON field names are compared exactly on the wire (camelCase vs snake_case drift is real contract drift); SQL/Prisma column names are normalized lowercase, and Prisma column ↔ TypeScript interface matching supports snake_case/camelCase conversion.
+
+### GraphQL SDL
+
+Every `type`, `input`, `interface`, `enum`, `scalar`, `union`, and `extend type` definition in `.graphql`/`.gql` files is indexed. Object fields are named `Type.field`; the containing definition kind is stored as the shape and the normalized type as the detail:
+
+| GraphQL type | Normalized detail |
+| :--- | :--- |
+| `ID`, `String`, `UUID`, `Date`, `DateTime`, `Email`, `URL` | `string` |
+| `Int`, `Float`, `BigInt`, `Long`, `Decimal` | `number` |
+| `Boolean` | `boolean` |
+| `JSON`, `JSONObject` | `object` |
+| `[T]`, `[T!]!`, nested lists | `unknown[]` (canonical `array`) |
+| `Customer`, enum names, custom scalars | name preserved for cross-schema tracing |
+
+Non-null markers (`T!`) are stripped; optionality is already carried by `Option<T>` / `T | null` / `?` in the other extractors. Descriptions, comments, field arguments, directives, and default values are skipped without being mistaken for fields. `enum` definitions contribute both the member set (`A|B|C`) and per-value nodes.
+
+### OpenAPI / Swagger
+
+Both JSON and YAML documents are supported without extra dependencies. Schemas are read from `components.schemas` (OpenAPI 3.x) or `definitions` (Swagger 2.0):
+
+- Properties listed in a schema's `required` array are non-optional; everything else is emitted with a ` | null` suffix, matching the other languages' optionality convention. `nullable: true` and OpenAPI 3.1 `type: ["string", "null"]` also produce ` | null`.
+- `$ref` properties keep the referenced schema name (e.g. `#/components/schemas/Address` → `Address`) so references stay traceable across files.
+- `format` refines the wire primitive: `uuid`, `date-time`, `email` → `string`; `int32`, `int64`, `float`, `double` → `number`.
+- `allOf` members are merged (including `$ref` members), so composed schemas expose the full field set. `description` block scalars, `example`, and other metadata keys are ignored.
+
+### Inline Suppression (`seam-ignore`)
+
+Mark fields that are intentionally outside the wire contract (password hashes, internal tokens, debug-only columns) so they never produce drift noise. Add a `seam-ignore` directive in a comment:
+
+```typescript
+export interface User {
+  id: number;
+  password_hash: string; // seam-ignore
+  // seam-ignore
+  internal_token: string;
+  email: string;
+}
+```
+
+```rust
+pub struct User {
+    pub id: u64,
+    pub password_hash: String, // seam-ignore
+    // seam-ignore
+    #[serde(rename = "token")]
+    pub token: String,
+    pub email: String,
+}
+```
+
+```python
+class User(BaseModel):
+    id: int
+    password_hash: str  # seam-ignore
+    # seam-ignore
+    password_salt: str
+    email: str
+```
+
+```sql
+CREATE TABLE users (
+  id INTEGER PRIMARY KEY,
+  password_hash TEXT, -- seam-ignore
+  email TEXT
+);
+```
+
+Semantics:
+
+- An inline directive suppresses the contract node anchored to that line (field, property, column, enum value).
+- A standalone comment containing `seam-ignore` suppresses its own line **and** the next line, which covers Rust attributes above a field and multi-line declarations.
+- Directives are recognized only inside real comments (`//`, `#`, `--`, `/*`), never inside string literals; `#[...]`/`#![...]` Rust attributes are not comments.
+- Supported across TypeScript/JavaScript, Rust, Python (Pydantic, `TypedDict`, `@dataclass`), Go struct tags, SQL DDL/migrations, GraphQL SDL, and OpenAPI YAML.
 
 ## Verification & Demo Fixture
 

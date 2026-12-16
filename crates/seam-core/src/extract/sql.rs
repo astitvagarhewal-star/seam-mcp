@@ -3,7 +3,7 @@
 //! Uses lightweight regex parsing (DDL + query refs) instead of a full grammar —
 //! dependable for migrations and inline query strings, and cheap to run per edit.
 
-use crate::extract::util::line_of;
+use crate::extract::util::{line_of, IgnoreLines};
 use crate::extract::ContractExtractor;
 use crate::index::Lang;
 use crate::ir::{ContractNode, NodeKind};
@@ -122,28 +122,42 @@ pub fn strip_sql_comments(s: &str) -> String {
     out
 }
 
-/// Split a comma list at paren depth 0.
-fn split_top_level(s: &str) -> Vec<String> {
+/// Split a comma list at paren depth 0, returning each trimmed segment and the
+/// byte offset of its first non-whitespace character inside `s`.
+fn split_top_level_spans(s: &str) -> Vec<(String, usize)> {
     let mut out = Vec::new();
     let mut depth = 0i32;
-    let mut cur = String::new();
-    for c in s.chars() {
+    let mut start = 0usize;
+    for (i, c) in s.char_indices() {
         match c {
             '(' => depth += 1,
             ')' => depth -= 1,
             ',' if depth == 0 => {
-                out.push(cur.trim().to_string());
-                cur.clear();
-                continue;
+                push_span(&mut out, s, start, i);
+                start = i + 1;
             }
             _ => {}
         }
-        cur.push(c);
     }
-    if !cur.trim().is_empty() {
-        out.push(cur.trim().to_string());
-    }
+    push_span(&mut out, s, start, s.len());
     out
+}
+
+fn push_span(out: &mut Vec<(String, usize)>, s: &str, start: usize, end: usize) {
+    let raw = &s[start..end];
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() {
+        let offset = start + (raw.len() - raw.trim_start().len());
+        out.push((trimmed.to_string(), offset));
+    }
+}
+
+/// Split a comma list at paren depth 0.
+fn split_top_level(s: &str) -> Vec<String> {
+    split_top_level_spans(s)
+        .into_iter()
+        .map(|(part, _)| part)
+        .collect()
 }
 
 fn unquote(s: &str) -> String {
@@ -154,6 +168,8 @@ fn unquote(s: &str) -> String {
 
 /// Parse CREATE TABLE / ALTER TABLE statements in `text` into Column nodes.
 pub fn extract_ddl(file: &str, text: &str, out: &mut Vec<ContractNode>) {
+    // Parse suppression directives before comments are stripped.
+    let ignores = IgnoreLines::parse(text);
     let text = strip_sql_comments(text);
     let text = text.as_str();
     for cap in RE_CREATE.captures_iter(text) {
@@ -177,8 +193,11 @@ pub fn extract_ddl(file: &str, text: &str, out: &mut Vec<ContractNode>) {
             }
         }
         let body = &text[open + 1..close];
-        let line = line_of(text, group_start(&cap, 0));
-        for coldef in split_top_level(body) {
+        for (coldef, offset) in split_top_level_spans(body) {
+            let col_line = line_of(text, open + 1 + offset);
+            if ignores.is_ignored(col_line) {
+                continue;
+            }
             let mut it = coldef.split_whitespace();
             let Some(first) = it.next() else { continue };
             let first_u = first.to_uppercase();
@@ -201,7 +220,7 @@ pub fn extract_ddl(file: &str, text: &str, out: &mut Vec<ContractNode>) {
                 NodeKind::Column,
                 "sql",
                 file,
-                line,
+                col_line,
                 format!("{table}.{col}"),
                 "present".to_string(),
                 ty,
@@ -222,11 +241,15 @@ pub fn extract_ddl(file: &str, text: &str, out: &mut Vec<ContractNode>) {
             );
             continue;
         }
+        let line = line_of(text, group_start(&cap, 0));
+        if ignores.is_ignored(line) {
+            continue;
+        }
         out.push(ContractNode::new(
             NodeKind::Column,
             "sql",
             file,
-            line_of(text, group_start(&cap, 0)),
+            line,
             format!("{table}.{col}"),
             "present".to_string(),
             group(&cap, 3).trim().to_string(),
@@ -246,11 +269,15 @@ pub fn extract_ddl(file: &str, text: &str, out: &mut Vec<ContractNode>) {
             );
             continue;
         }
+        let line = line_of(text, group_start(&cap, 0));
+        if ignores.is_ignored(line) {
+            continue;
+        }
         out.push(ContractNode::new(
             NodeKind::Column,
             "sql",
             file,
-            line_of(text, group_start(&cap, 0)),
+            line,
             format!("{table}.{col}"),
             "dropped".to_string(),
             String::new(),
@@ -261,6 +288,9 @@ pub fn extract_ddl(file: &str, text: &str, out: &mut Vec<ContractNode>) {
         let old = unquote(group(&cap, 2)).to_lowercase();
         let new = unquote(group(&cap, 3)).to_lowercase();
         let line = line_of(text, group_start(&cap, 0));
+        if ignores.is_ignored(line) {
+            continue;
+        }
         out.push(ContractNode::new(
             NodeKind::Column,
             "sql",
