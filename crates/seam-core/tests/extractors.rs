@@ -3033,7 +3033,10 @@ message Catalog {
         proto_field(&nodes, "Catalog.Product.variants").detail,
         "object"
     );
-    assert_eq!(proto_field(&nodes, "Catalog.Product.images").detail, "Image[]");
+    assert_eq!(
+        proto_field(&nodes, "Catalog.Product.images").detail,
+        "Image[]"
+    );
     assert_eq!(
         proto_field(&nodes, "Catalog.Product.Availability").shape,
         "enum"
@@ -3453,7 +3456,10 @@ const ReferencedSchema = z.object({
         runtime_field(&nodes, "ExtendedSchema.age").detail,
         "number | null"
     );
-    assert_eq!(runtime_field(&nodes, "ReferencedSchema.id").detail, "string");
+    assert_eq!(
+        runtime_field(&nodes, "ReferencedSchema.id").detail,
+        "string"
+    );
     assert_eq!(
         runtime_field(&nodes, "ReferencedSchema.name").detail,
         "string",
@@ -4005,7 +4011,10 @@ export const users = pgTable("users", {
     assert_eq!(column_node(&nodes, "users.active").detail, "boolean");
     assert_eq!(column_node(&nodes, "users.created_at").detail, "string");
     assert_eq!(column_node(&nodes, "users.external_id").detail, "string");
-    assert_eq!(column_node(&nodes, "users.metadata").detail, "object | null");
+    assert_eq!(
+        column_node(&nodes, "users.metadata").detail,
+        "object | null"
+    );
     assert_eq!(column_node(&nodes, "users.price").detail, "number");
 }
 
@@ -4049,11 +4058,20 @@ export const orders = mysqlTable("orders", {
     assert_eq!(column_node(&nodes, "orders.id").detail, "number");
     assert_eq!(column_node(&nodes, "orders.quantity").detail, "number");
     assert_eq!(column_node(&nodes, "orders.total_cents").detail, "number");
-    assert_eq!(column_node(&nodes, "orders.customer_email").detail, "string");
+    assert_eq!(
+        column_node(&nodes, "orders.customer_email").detail,
+        "string"
+    );
     assert_eq!(column_node(&nodes, "orders.paid").detail, "boolean");
     assert_eq!(column_node(&nodes, "orders.placed_at").detail, "string");
-    assert_eq!(column_node(&nodes, "orders.payload").detail, "object | null");
-    assert_eq!(column_node(&nodes, "orders.discount").detail, "number | null");
+    assert_eq!(
+        column_node(&nodes, "orders.payload").detail,
+        "object | null"
+    );
+    assert_eq!(
+        column_node(&nodes, "orders.discount").detail,
+        "number | null"
+    );
 }
 
 #[test]
@@ -4173,10 +4191,7 @@ export const publicEnum = pgEnum("public_state", ["open", "closed"]);
 "#;
     let nodes = extract_file("db/enums.ts", src);
     assert_absent(&nodes, "internal_state");
-    assert_eq!(
-        runtime_field(&nodes, "public_state").detail,
-        "open|closed"
-    );
+    assert_eq!(runtime_field(&nodes, "public_state").detail, "open|closed");
 }
 
 #[test]
@@ -4266,12 +4281,7 @@ export const orders = pgTable("orders", {
 "#;
     let nodes = extract_file("db/multi.ts", src);
     let cols = column_names(&nodes);
-    for expected in [
-        "users.id",
-        "users.email",
-        "orders.id",
-        "orders.user_id",
-    ] {
+    for expected in ["users.id", "users.email", "orders.id", "orders.user_id"] {
         assert!(cols.contains(&expected), "missing {expected}: {cols:?}");
     }
 }
@@ -4523,4 +4533,635 @@ export interface Database {
             node.detail
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// SQLAlchemy 2.0 & Django ORM models
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sqlalchemy_2_declarative_mapped_columns() {
+    let src = r##"
+from datetime import datetime
+from typing import Optional
+from sqlalchemy import String, Integer, DateTime, Boolean
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+class Base(DeclarativeBase):
+    pass
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    email: Mapped[str] = mapped_column(String(255), unique=True)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    nickname: Mapped[Optional[str]] = mapped_column(String(80))
+"##;
+    let nodes = extract_file("app/models.py", src);
+    assert_eq!(column_node(&nodes, "users.id").detail, "int");
+    assert_eq!(column_node(&nodes, "users.email").detail, "str");
+    assert_eq!(column_node(&nodes, "users.active").detail, "bool");
+    assert_eq!(column_node(&nodes, "users.created_at").detail, "datetime");
+    assert_eq!(column_node(&nodes, "users.nickname").detail, "str | null");
+    assert!(column_names(&nodes).contains(&"users.id"));
+}
+
+#[test]
+fn sqlalchemy_legacy_declarative_base_columns() {
+    let src = r##"
+from sqlalchemy import Column, Integer, String, Boolean
+from sqlalchemy.ext.declarative import declarative_base
+
+Base = declarative_base()
+
+class Order(Base):
+    __tablename__ = "orders"
+    id = Column(Integer, primary_key=True)
+    status = Column(String(32), nullable=False)
+    note = Column(String(200))
+    paid = Column(Boolean, nullable=False, default=False)
+"##;
+    let nodes = extract_file("app/models.py", src);
+    assert_eq!(column_node(&nodes, "orders.id").detail, "int");
+    assert_eq!(column_node(&nodes, "orders.status").detail, "str");
+    assert_eq!(column_node(&nodes, "orders.note").detail, "str | null");
+    assert_eq!(column_node(&nodes, "orders.paid").detail, "bool");
+}
+
+#[test]
+fn sqlalchemy_mapped_column_nullability_overrides() {
+    let src = r##"
+from typing import Optional
+from sqlalchemy.orm import Mapped, mapped_column
+
+class Account(Base):
+    __tablename__ = "accounts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    required_note: Mapped[Optional[str]] = mapped_column(nullable=False)
+    optional_name: Mapped[str] = mapped_column(nullable=True)
+    inferred_required: Mapped[str] = mapped_column()
+"##;
+    let nodes = extract_file("app/models.py", src);
+    assert_eq!(column_node(&nodes, "accounts.id").detail, "int");
+    assert_eq!(column_node(&nodes, "accounts.required_note").detail, "str");
+    assert_eq!(
+        column_node(&nodes, "accounts.optional_name").detail,
+        "str | null"
+    );
+    assert_eq!(
+        column_node(&nodes, "accounts.inferred_required").detail,
+        "str"
+    );
+}
+
+#[test]
+fn sqlalchemy_optional_union_spellings() {
+    let src = r##"
+from typing import Optional, Union
+from sqlalchemy.orm import Mapped, mapped_column
+
+class Booking(Base):
+    __tablename__ = "bookings"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    a: Mapped[Optional[str]] = mapped_column()
+    b: Mapped[str | None] = mapped_column()
+    c: Mapped[Union[int, None]] = mapped_column()
+    d: Mapped[str] = mapped_column()
+    e: Mapped[Optional[bool]] = mapped_column()
+"##;
+    let nodes = extract_file("app/models.py", src);
+    assert_eq!(column_node(&nodes, "bookings.a").detail, "str | null");
+    assert_eq!(column_node(&nodes, "bookings.b").detail, "str | null");
+    assert_eq!(column_node(&nodes, "bookings.c").detail, "int | null");
+    assert_eq!(column_node(&nodes, "bookings.d").detail, "str");
+    assert_eq!(column_node(&nodes, "bookings.e").detail, "bool | null");
+}
+
+#[test]
+fn sqlalchemy_foreign_key_mapped_column() {
+    let src = r##"
+from datetime import datetime
+from sqlalchemy import DateTime, ForeignKey, Integer, String
+from sqlalchemy.orm import Mapped, mapped_column
+
+class Order(Base):
+    __tablename__ = "orders"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    placed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+"##;
+    let nodes = extract_file("app/models.py", src);
+    assert_eq!(column_node(&nodes, "orders.id").detail, "int");
+    assert_eq!(column_node(&nodes, "orders.user_id").detail, "int");
+    assert_eq!(column_node(&nodes, "orders.placed_at").detail, "datetime");
+}
+
+#[test]
+fn sqlalchemy_foreign_key_legacy_column() {
+    let src = r##"
+from sqlalchemy import Column, ForeignKey, Integer, Numeric, String
+
+class OrderLine(Base):
+    __tablename__ = "order_lines"
+    id = Column(Integer, primary_key=True)
+    order_id = Column("order_id_fk", Integer, ForeignKey("orders.id"), nullable=False)
+    sku = Column(String(64), nullable=False)
+    price = Column(Numeric(10, 2), nullable=False)
+"##;
+    let nodes = extract_file("app/models.py", src);
+    assert_eq!(column_node(&nodes, "order_lines.id").detail, "int");
+    assert_eq!(column_node(&nodes, "order_lines.order_id_fk").detail, "int");
+    assert_absent(&nodes, "order_lines.order_id");
+    assert_eq!(column_node(&nodes, "order_lines.sku").detail, "str");
+    assert_eq!(column_node(&nodes, "order_lines.price").detail, "float");
+}
+
+#[test]
+fn sqlalchemy_explicit_column_name_overrides_attribute() {
+    let src = r##"
+from sqlalchemy import Column, Integer, String
+from sqlalchemy.orm import Mapped, mapped_column
+
+class Person(Base):
+    __tablename__ = "people"
+    user_id: Mapped[int] = mapped_column("account_id", Integer, primary_key=True)
+    full_name: Mapped[str] = mapped_column("display_name", String(120), nullable=False)
+    from_legacy = Column("legacy_col", String(10), nullable=True)
+"##;
+    let nodes = extract_file("app/models.py", src);
+    assert_eq!(column_node(&nodes, "people.account_id").detail, "int");
+    assert_eq!(column_node(&nodes, "people.display_name").detail, "str");
+    assert_eq!(
+        column_node(&nodes, "people.legacy_col").detail,
+        "str | null"
+    );
+    assert_absent(&nodes, "people.user_id");
+    assert_absent(&nodes, "people.full_name");
+}
+
+#[test]
+fn sqlalchemy_special_column_types() {
+    let src = r##"
+from datetime import date, time
+from uuid import UUID
+from sqlalchemy import JSON, ARRAY, LargeBinary, Date, Time, Uuid
+from sqlalchemy.orm import Mapped, mapped_column
+
+class Event(Base):
+    __tablename__ = "events"
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    payload: Mapped[dict] = mapped_column(JSON)
+    labels: Mapped[list] = mapped_column(ARRAY)
+    raw: Mapped[str] = mapped_column(LargeBinary, nullable=False)
+    day: Mapped[date] = mapped_column(Date)
+    at: Mapped[time] = mapped_column(Time)
+    unknown_field: Mapped[str] = mapped_column(CustomType())
+"##;
+    let nodes = extract_file("app/models.py", src);
+    assert_eq!(column_node(&nodes, "events.id").detail, "UUID");
+    assert_eq!(column_node(&nodes, "events.payload").detail, "dict");
+    assert_eq!(column_node(&nodes, "events.labels").detail, "list");
+    assert_eq!(column_node(&nodes, "events.raw").detail, "str");
+    assert_eq!(column_node(&nodes, "events.day").detail, "date");
+    assert_eq!(column_node(&nodes, "events.at").detail, "time");
+    // Unknown explicit type falls back to the mapped annotation.
+    assert_eq!(column_node(&nodes, "events.unknown_field").detail, "str");
+}
+
+#[test]
+fn sqlalchemy_multiline_mapped_column_definitions() {
+    let src = r##"
+from datetime import datetime
+from sqlalchemy import DateTime, String, Text, func
+from sqlalchemy.orm import Mapped, mapped_column
+
+class Article(Base):
+    __tablename__ = "articles"
+    id: Mapped[int] = mapped_column(
+        primary_key=True,
+    )
+    title: Mapped[str] = mapped_column(
+        String(200),
+        nullable=False,
+        index=True,
+    )
+    body: Mapped[str | None] = mapped_column(
+        Text,
+        default=None,
+    )
+    published_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+"##;
+    let nodes = extract_file("app/models.py", src);
+    assert_eq!(column_node(&nodes, "articles.id").detail, "int");
+    assert_eq!(column_node(&nodes, "articles.title").detail, "str");
+    assert_eq!(column_node(&nodes, "articles.body").detail, "str | null");
+    assert_eq!(
+        column_node(&nodes, "articles.published_at").detail,
+        "datetime"
+    );
+}
+
+#[test]
+fn sqlalchemy_relationships_are_not_columns() {
+    let src = r##"
+from sqlalchemy import ForeignKey, Integer, String
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    email: Mapped[str] = mapped_column(String(255))
+    orders: Mapped[list["Order"]] = relationship(back_populates="user")
+
+class Order(Base):
+    __tablename__ = "orders"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"))
+"##;
+    let nodes = extract_file("app/models.py", src);
+    let names = column_names(&nodes);
+    assert!(names.contains(&"users.id"), "cols: {names:?}");
+    assert!(names.contains(&"users.email"), "cols: {names:?}");
+    assert!(names.contains(&"orders.user_id"), "cols: {names:?}");
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.contains("orders") && n.starts_with("users.")),
+        "relationship must not emit a column: {names:?}"
+    );
+    assert_eq!(
+        nodes.iter().filter(|n| n.kind == NodeKind::Column).count(),
+        4
+    );
+}
+
+#[test]
+fn sqlalchemy_default_table_name_lowercased_class() {
+    let src = r##"
+from sqlalchemy import Column, Integer, String
+
+class Invoice(Base):
+    id = Column(Integer, primary_key=True)
+    number = Column(String(40), nullable=False)
+"##;
+    let nodes = extract_file("app/models.py", src);
+    assert_eq!(column_node(&nodes, "invoice.id").detail, "int");
+    assert_eq!(column_node(&nodes, "invoice.number").detail, "str");
+}
+
+#[test]
+fn sqlalchemy_tablename_aliases_and_seam_ignore() {
+    let src = r##"
+from sqlalchemy import Column, Integer, String
+from sqlalchemy.orm import Mapped, mapped_column
+
+class Secret(Base):
+    __tablename__ = "secrets"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    password_hash: Mapped[str] = mapped_column(String(255))  # seam-ignore
+    # seam-ignore
+    reset_token: Mapped[str] = mapped_column(String(255))
+    encrypted: Mapped[str] = mapped_column(String(255), nullable=False)
+"##;
+    let nodes = extract_file("app/models.py", src);
+    assert!(column_names(&nodes).contains(&"secrets.id"));
+    assert!(column_names(&nodes).contains(&"secrets.encrypted"));
+    assert_absent(&nodes, "secrets.password_hash");
+    assert_absent(&nodes, "secrets.reset_token");
+}
+
+#[test]
+fn sqlalchemy_multi_line_seam_ignore_suppresses_field() {
+    let src = r##"
+from sqlalchemy.orm import Mapped, mapped_column
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    # seam-ignore
+    legacy: Mapped[str] = mapped_column(
+        nullable=False,
+        index=True,
+    )
+    email: Mapped[str] = mapped_column(nullable=False)
+"##;
+    let nodes = extract_file("app/models.py", src);
+    assert_eq!(column_node(&nodes, "users.email").detail, "str");
+    assert_absent(&nodes, "users.legacy");
+}
+
+#[test]
+fn sqlalchemy_column_indented_comments_and_annotations_ignored_safely() {
+    let src = r##"
+from sqlalchemy import Column, Integer, String
+
+class Widget(Base):
+    __tablename__ = "widgets"
+    # a comment = with equals
+    id = Column(Integer, primary_key=True)
+    label = Column(String(40), nullable=False)  # comment (with parens
+    description = Column(String(200))
+"##;
+    let nodes = extract_file("app/models.py", src);
+    assert_eq!(column_node(&nodes, "widgets.id").detail, "int");
+    assert_eq!(column_node(&nodes, "widgets.label").detail, "str");
+    assert_eq!(
+        column_node(&nodes, "widgets.description").detail,
+        "str | null"
+    );
+}
+
+#[test]
+fn sqlalchemy_undeclared_base_still_extracts_legacy_columns() {
+    let src = r##"
+from sqlalchemy import Column, DateTime, Integer, String
+from sqlalchemy.orm import declarative_base
+
+Base = declarative_base()
+
+class Job(Base):
+    __tablename__ = "jobs"
+    id = Column(Integer, primary_key=True)
+    queue = Column(String(50), nullable=False, index=True)
+    finished_at = Column(DateTime, nullable=True)
+    attempts = Column(Integer, nullable=False, default=0)
+"##;
+    let nodes = extract_file("app/models.py", src);
+    assert_eq!(column_node(&nodes, "jobs.queue").detail, "str");
+    assert_eq!(
+        column_node(&nodes, "jobs.finished_at").detail,
+        "datetime | null"
+    );
+    assert_eq!(column_node(&nodes, "jobs.attempts").detail, "int");
+}
+
+#[test]
+fn django_model_basic_field_types() {
+    let src = r##"
+from django.db import models
+
+class User(models.Model):
+    id = models.BigAutoField(primary_key=True)
+    email = models.EmailField(max_length=255)
+    bio = models.TextField(blank=True)
+    age = models.IntegerField(null=True)
+    score = models.FloatField(null=True)
+    active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    birthday = models.DateField(null=True)
+    uid = models.UUIDField(null=True)
+    settings = models.JSONField(null=True)
+"##;
+    let nodes = extract_file("app/models.py", src);
+    assert_eq!(column_node(&nodes, "user.id").detail, "int");
+    assert_eq!(column_node(&nodes, "user.email").detail, "str");
+    assert_eq!(column_node(&nodes, "user.bio").detail, "str");
+    assert_eq!(column_node(&nodes, "user.age").detail, "int | null");
+    assert_eq!(column_node(&nodes, "user.score").detail, "float | null");
+    assert_eq!(column_node(&nodes, "user.active").detail, "bool");
+    assert_eq!(column_node(&nodes, "user.created_at").detail, "datetime");
+    assert_eq!(column_node(&nodes, "user.birthday").detail, "date | null");
+    assert_eq!(column_node(&nodes, "user.uid").detail, "UUID | null");
+    assert_eq!(column_node(&nodes, "user.settings").detail, "dict | null");
+}
+
+#[test]
+fn django_null_vs_blank_semantics() {
+    let src = r##"
+from django.db import models
+
+class Profile(models.Model):
+    required = models.CharField(max_length=100)
+    blank_only = models.CharField(max_length=100, blank=True)
+    null_only = models.CharField(max_length=100, null=True)
+    null_and_blank = models.CharField(max_length=100, null=True, blank=True)
+    explicit_not_null = models.CharField(max_length=100, null=False)
+"##;
+    let nodes = extract_file("app/models.py", src);
+    assert_eq!(column_node(&nodes, "profile.required").detail, "str");
+    assert_eq!(column_node(&nodes, "profile.blank_only").detail, "str");
+    assert_eq!(
+        column_node(&nodes, "profile.null_only").detail,
+        "str | null"
+    );
+    assert_eq!(
+        column_node(&nodes, "profile.null_and_blank").detail,
+        "str | null"
+    );
+    assert_eq!(
+        column_node(&nodes, "profile.explicit_not_null").detail,
+        "str"
+    );
+}
+
+#[test]
+fn django_db_table_meta_and_db_column() {
+    let src = r##"
+from django.db import models
+
+class Customer(models.Model):
+    class Meta:
+        db_table = "customers"
+        ordering = ["id"]
+
+    id = models.AutoField(primary_key=True)
+    full_name = models.CharField("full name", max_length=120, db_column="full_name")
+    legacy = models.IntegerField(db_column="legacy_id", null=True)
+"##;
+    let nodes = extract_file("app/models.py", src);
+    assert_eq!(column_node(&nodes, "customers.id").detail, "int");
+    assert_eq!(column_node(&nodes, "customers.full_name").detail, "str");
+    assert_eq!(
+        column_node(&nodes, "customers.legacy_id").detail,
+        "int | null"
+    );
+    assert_absent(&nodes, "customers.legacy");
+}
+
+#[test]
+fn django_foreign_key_and_one_to_one_columns() {
+    let src = r##"
+from django.db import models
+
+class Order(models.Model):
+    id = models.BigAutoField(primary_key=True)
+    user = models.ForeignKey("User", on_delete=models.CASCADE)
+    billing = models.ForeignKey("Billing", on_delete=models.SET_NULL, null=True, db_column="billing_id")
+    profile = models.OneToOneField("Profile", on_delete=models.CASCADE)
+    currency = models.CharField(max_length=3, default="USD")
+"##;
+    let nodes = extract_file("app/models.py", src);
+    assert_eq!(column_node(&nodes, "order.id").detail, "int");
+    assert_eq!(column_node(&nodes, "order.user_id").detail, "int");
+    assert_eq!(column_node(&nodes, "order.billing_id").detail, "int | null");
+    assert_eq!(column_node(&nodes, "order.profile_id").detail, "int");
+    assert_eq!(column_node(&nodes, "order.currency").detail, "str");
+}
+
+#[test]
+fn django_many_to_many_and_reverse_relations_ignored() {
+    let src = r##"
+from django.db import models
+
+class Group(models.Model):
+    id = models.AutoField(primary_key=True)
+    name = models.CharField(max_length=80, unique=True)
+    members = models.ManyToManyField("User", related_name="groups")
+"##;
+    let nodes = extract_file("app/models.py", src);
+    let names = column_names(&nodes);
+    assert!(names.contains(&"group.id"));
+    assert!(names.contains(&"group.name"));
+    assert!(
+        !names.iter().any(|n| n.contains("members")),
+        "ManyToManyField must not become a column: {names:?}"
+    );
+}
+
+#[test]
+fn django_seam_ignore_suppresses_fields() {
+    let src = r##"
+from django.db import models
+
+class User(models.Model):
+    id = models.AutoField(primary_key=True)
+    password_hash = models.CharField(max_length=255)  # seam-ignore
+    # seam-ignore
+    api_secret = models.CharField(max_length=255)
+    email = models.EmailField(max_length=255)
+"##;
+    let nodes = extract_file("app/models.py", src);
+    assert!(column_names(&nodes).contains(&"user.email"));
+    assert_absent(&nodes, "user.password_hash");
+    assert_absent(&nodes, "user.api_secret");
+}
+
+#[test]
+fn django_multiline_field_definition() {
+    let src = r##"
+from django.db import models
+from django.db.models import Q
+
+class Product(models.Model):
+    id = models.BigAutoField(primary_key=True)
+    name = models.CharField(
+        max_length=200,
+        db_index=True,
+    )
+    price = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        null=True,
+    )
+    sku = models.CharField(
+        max_length=64,
+        db_column="sku_code",
+        unique=True,
+    )
+"##;
+    let nodes = extract_file("app/models.py", src);
+    assert_eq!(column_node(&nodes, "product.name").detail, "str");
+    assert_eq!(column_node(&nodes, "product.price").detail, "float | null");
+    assert_eq!(column_node(&nodes, "product.sku_code").detail, "str");
+}
+
+#[test]
+fn django_auto_field_primary_key_is_non_null() {
+    let src = r##"
+from django.db import models
+
+class Log(models.Model):
+    id = models.AutoField(primary_key=True, null=True)
+    message = models.TextField()
+    level = models.CharField(max_length=10, null=True)
+"##;
+    let nodes = extract_file("app/models.py", src);
+    assert_eq!(column_node(&nodes, "log.id").detail, "int");
+    assert_eq!(column_node(&nodes, "log.message").detail, "str");
+    assert_eq!(column_node(&nodes, "log.level").detail, "str | null");
+}
+
+#[test]
+fn sqlalchemy_and_django_match_sql_migration_columns() {
+    let sql = r##"
+CREATE TABLE customers (
+  id BIGSERIAL PRIMARY KEY,
+  email VARCHAR(255) NOT NULL,
+  nickname VARCHAR(100)
+);
+"##;
+    let sqlalchemy = r##"
+from sqlalchemy.orm import Mapped, mapped_column
+
+class Customer(Base):
+    __tablename__ = "customers"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    email: Mapped[str] = mapped_column(nullable=False)
+    nickname: Mapped[str | None] = mapped_column()
+"##;
+    let django = r##"
+from django.db import models
+
+class Customer(models.Model):
+    class Meta:
+        db_table = "customers"
+    id = models.BigAutoField(primary_key=True)
+    email = models.EmailField(max_length=255)
+    nickname = models.CharField(max_length=100, null=True)
+"##;
+    let mut nodes = extract_file("db/migrations/001.sql", sql);
+    nodes.extend(extract_file("app/sqlalchemy_models.py", sqlalchemy));
+    nodes.extend(extract_file("app/django_models.py", django));
+    let cols = column_names(&nodes);
+    for expected in ["customers.id", "customers.email", "customers.nickname"] {
+        assert_eq!(
+            cols.iter().filter(|c| **c == expected).count(),
+            3,
+            "SQL + SQLAlchemy + Django should all define {expected}: {cols:?}"
+        );
+    }
+}
+
+#[test]
+fn tortoise_orm_table_and_fields() {
+    let src = r##"
+from tortoise import fields
+from tortoise.models import Model
+
+class Event(Model):
+    id = fields.IntField(pk=True)
+    name = fields.CharField(max_length=100)
+    note = fields.TextField(null=True)
+
+    class Meta:
+        table = "events"
+"##;
+    let nodes = extract_file("app/models.py", src);
+    assert_eq!(column_node(&nodes, "events.id").detail, "int");
+    assert_eq!(column_node(&nodes, "events.name").detail, "str");
+    assert_eq!(column_node(&nodes, "events.note").detail, "str | null");
+}
+
+#[test]
+fn orm_models_emit_present_column_shape_with_line_numbers() {
+    let src = r##"
+from sqlalchemy.orm import Mapped, mapped_column
+
+class Item(Base):
+    __tablename__ = "items"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(nullable=False)
+"##;
+    let nodes = extract_file("app/models.py", src);
+    let id = column_node(&nodes, "items.id");
+    assert_eq!(id.shape, "present");
+    assert_eq!(id.line, 6);
+    let name = column_node(&nodes, "items.name");
+    assert_eq!(name.shape, "present");
+    assert_eq!(name.line, 7);
 }
