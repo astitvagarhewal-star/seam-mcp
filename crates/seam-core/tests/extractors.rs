@@ -8686,3 +8686,1289 @@ fn polyglot_commerce_example_end_to_end_drift_verification() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Phase 10: adversarial & fuzz robustness tests
+// ---------------------------------------------------------------------------
+
+const FUZZ_ALPHABET: &str = "abcXYZ019_{}[]()<>=:;,.\"'`/\\|&$#@!?+-*% \n\té😀\u{0}";
+
+fn fuzz_text(seed: u64, len: usize) -> String {
+    let chars: Vec<char> = FUZZ_ALPHABET.chars().collect();
+    let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut out = String::with_capacity(len * 2);
+    for _ in 0..len {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let idx = ((state >> 33) as usize) % chars.len();
+        out.push(chars[idx]);
+    }
+    out
+}
+
+fn assert_safe_nodes(nodes: &[seam_core::ir::ContractNode], expected_file: &str) {
+    use seam_core::ir::{MAX_DETAIL_BYTES, MAX_NAME_BYTES, MAX_SHAPE_BYTES};
+    for node in nodes {
+        assert_eq!(node.file, expected_file, "node file mismatch: {node:?}");
+        assert!(node.line >= 1, "line numbers are 1-based: {node:?}");
+        assert!(
+            node.name.len() <= MAX_NAME_BYTES,
+            "node name exceeds cap: {} bytes",
+            node.name.len()
+        );
+        assert!(
+            node.shape.len() <= MAX_SHAPE_BYTES,
+            "node shape exceeds cap: {} bytes",
+            node.shape.len()
+        );
+        assert!(
+            node.detail.len() <= MAX_DETAIL_BYTES,
+            "node detail exceeds cap: {} bytes",
+            node.detail.len()
+        );
+        for (label, text) in [
+            ("name", node.name.as_str()),
+            ("shape", node.shape.as_str()),
+            ("detail", node.detail.as_str()),
+        ] {
+            assert!(
+                !text
+                    .chars()
+                    .any(|c| c.is_control() && c != '\n' && c != '\t'),
+                "control byte survived sanitization in {label}: {text:?}"
+            );
+        }
+    }
+}
+
+// ----- TypeScript / JavaScript ---------------------------------------------
+
+#[test]
+fn adversarial_ts_unclosed_and_garbage_constructs_never_panic() {
+    let inputs: Vec<String> = [
+        "export interface Order { id: number; total: number",
+        "export interface X {\n  a: string\n",
+        "const s = \"unterminated",
+        "const s = 'unterminated \\",
+        "const t = `hello ${",
+        "/* unterminated comment",
+        "export const UserSchema = z.object({",
+        "export const UserSchema = z.object({ id: z.string().optional(",
+        "function f() { fetch(\"/api/orders/",
+        "async function f(){ await axios.get(`/api/${",
+        "process.env.",
+        "const x = pgTable(\"users\", {",
+        "interface Database {\n  users: {\n    id: number;\n",
+        "const x = v.object({ id: v.pipe(v.string(), v.optional(",
+        "}}}}]]]))))>",
+        "const x = z.object({ a: z.literal(\"\\é😀\") });",
+        "export const S = z.object({ id: z.string() }).pick({",
+        "export const S = z.object({ id: z.string() }).extend(S).",
+        "export const S = z.object({ id: z.string() }).merge(",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    for input in &inputs {
+        let nodes = extract_file("web/broken.ts", input);
+        assert_safe_nodes(&nodes, "web/broken.ts");
+    }
+    // `.js` and `.tsx` share the same extractor and must be equally robust.
+    for input in &inputs {
+        let js_nodes = extract_file("web/broken.js", input);
+        assert_safe_nodes(&js_nodes, "web/broken.js");
+        let tsx_nodes = extract_file("web/broken.tsx", input);
+        assert_safe_nodes(&tsx_nodes, "web/broken.tsx");
+    }
+}
+
+#[test]
+fn adversarial_ts_escaped_multibyte_and_comments_are_safe() {
+    let src = r##"
+export const OrderSchema = z.object({
+  id: z.string(),
+  // é😀 comment
+  label: z.literal("\\é😀"),
+  /* nested quote " */
+  total: z.number().optional(),
+});
+const loose = `unterminated ${"\\é"}
+"##;
+    let nodes = extract_file("web/escaped.ts", src);
+    assert_safe_nodes(&nodes, "web/escaped.ts");
+    assert_eq!(runtime_field(&nodes, "OrderSchema.id").detail, "string");
+    assert_eq!(runtime_field(&nodes, "OrderSchema.label").detail, "string");
+    assert_eq!(
+        runtime_field(&nodes, "OrderSchema.total").detail,
+        "number | null"
+    );
+}
+
+#[test]
+fn adversarial_ts_deeply_nested_generics_and_zod_chains() {
+    let mut deep_type = String::from("string");
+    for _ in 0..120 {
+        deep_type = format!("Array<{deep_type}>");
+    }
+    let ts_src = format!("export interface Deep {{\n  nested: {deep_type};\n}}\n");
+    let ts_nodes = extract_file("web/deep.ts", &ts_src);
+    assert_safe_nodes(&ts_nodes, "web/deep.ts");
+    let nested = ts_nodes
+        .iter()
+        .find(|n| n.kind == NodeKind::JsonField && n.name == "Deep.nested");
+    assert!(
+        nested.is_some(),
+        "deep interface field should parse: {ts_nodes:?}"
+    );
+    assert!(nested.unwrap().detail.starts_with("Array<"));
+
+    let chain = ".optional()".repeat(200);
+    let zod_src =
+        format!("export const DeepSchema = z.object({{\n  id: z.string(){chain},\n}});\n");
+    let zod_nodes = extract_file("web/deep-schema.ts", &zod_src);
+    assert_safe_nodes(&zod_nodes, "web/deep-schema.ts");
+    assert_eq!(
+        runtime_field(&zod_nodes, "DeepSchema.id").detail,
+        "string | null"
+    );
+}
+
+#[test]
+fn adversarial_ts_zod_valibot_operations_on_malformed_objects_terminate() {
+    let malformed = [
+        "export const S = z.object({ id: z.string() }).pick(",
+        "export const S = z.object({ id: z.string() }).pick({ id: true",
+        "export const S = z.object({ id: z.string() }).omit([\"id\"",
+        "export const S = z.object({ id: z.string() }).extend({",
+        "export const S = z.object({ id: z.string() }).merge(Unknown).extend({",
+        "export const S = v.object({ id: v.pipe(v.string(), v.optional(",
+        "export const S = v.object({ id: v.picklist([\"a\", \"b\") });",
+        "export const S = v.partial(v.object({ id: v.string() }",
+        "export const S = z.object({ a: z.string() }).array().optional().nullable().nullish().default(",
+    ];
+    for input in malformed {
+        let nodes = extract_file("web/chain-broken.ts", input);
+        assert_safe_nodes(&nodes, "web/chain-broken.ts");
+    }
+
+    let valid = r##"
+export const S = z.object({ id: z.string(), name: z.number() })
+  .omit({ id: true })
+  .partial()
+  .extend({ email: z.string().email() });
+"##;
+    let nodes = extract_file("web/chain.ts", valid);
+    assert_safe_nodes(&nodes, "web/chain.ts");
+    assert_absent(&nodes, "S.id");
+    assert_eq!(runtime_field(&nodes, "S.name").detail, "number | null");
+    assert_eq!(runtime_field(&nodes, "S.email").detail, "string");
+}
+
+#[test]
+fn fuzz_ts_deterministic_corpus_never_panics() {
+    for seed in 1..=12u64 {
+        let input = format!(
+            "export interface F {{ f: string; }}\n{}\nconst S = z.object({{ id: {} }});",
+            fuzz_text(seed, 220),
+            fuzz_text(seed * 7919, 40)
+        );
+        let nodes = extract_file("web/fuzz.ts", &input);
+        assert_safe_nodes(&nodes, "web/fuzz.ts");
+    }
+}
+
+// ----- Rust -----------------------------------------------------------------
+
+#[test]
+fn adversarial_rust_truncated_structs_attributes_and_routes() {
+    let inputs = [
+        "#[derive(Serialize)]\npub struct Order {\n    pub id: u64,\n    #[serde(rename = \"unterminated\n    pub total: f64,\n",
+        "#[derive(Serialize)]\npub struct Broken { pub a: String,",
+        "#[derive(Serialize)]\npub struct Garbage<'a> { pub x: &'a str // unclosed",
+        "#[get(\"/api/orders/{id}\")]\nasync fn get_order(",
+        "pub fn q() { let _ = std::env::var(\"UNCLOSED",
+        "pub fn q() { let _ = \"SELECT id FROM users WHERE name = '\"; }",
+        "/* unterminated comment",
+        "const S: &str = \"\\",
+        "#[serde(rename = \"\\é😀\")]\npub struct X { pub a: String }",
+    ];
+    for input in inputs {
+        let nodes = extract_file("src/broken.rs", input);
+        assert_safe_nodes(&nodes, "src/broken.rs");
+    }
+}
+
+#[test]
+fn adversarial_rust_diesel_and_seaorm_malformed_macros() {
+    let inputs = [
+        "table! { users (id) { id -> Integer, name -> Text, } }",
+        "table! { users (id) { id -> Nullable<Text, }}}",
+        "table! {",
+        "table! { users (id) { id -> Integer } } table! { posts (id) { id -> Integer, ",
+        "#[derive(DeriveEntityModel)]\n#[sea_orm(table_name = \"users\")]\npub struct Model {\n    #[sea_orm(primary_key)]\n    pub id: i32,\n    #[sea_orm(column_type = \"Text",
+        "#[derive(Serialize)]\n#[serde(rename_all = \"not_a_case\")]\npub struct Odd { pub id: String }",
+        "table! { users (id) { id -> Integer, \"unterminated } }",
+        "sea_orm::entity! { Model { id: i32, }",
+    ];
+    for input in inputs {
+        let nodes = extract_file("src/broken_macro.rs", input);
+        assert_safe_nodes(&nodes, "src/broken_macro.rs");
+    }
+}
+
+#[test]
+fn adversarial_rust_deep_generics_and_long_tokens() {
+    let deep = format!(
+        "pub struct Deep {{ pub f: Option<{}String{} }}",
+        "Vec<".repeat(300),
+        ">".repeat(300)
+    );
+    let nodes = extract_file("src/deep.rs", &deep);
+    assert_safe_nodes(&nodes, "src/deep.rs");
+
+    let long_ident = format!(
+        "pub struct Long {{\n    pub {}: String,\n}}",
+        "a".repeat(5000)
+    );
+    let nodes = extract_file("src/long.rs", &long_ident);
+    assert_safe_nodes(&nodes, "src/long.rs");
+    assert!(nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::JsonField && n.name.starts_with("Long."))
+        .all(|n| n.name.len() <= seam_core::ir::MAX_NAME_BYTES));
+
+    let raw = "pub const X: &str = r#\"unterminated raw string with \"quotes\" and é😀";
+    let nodes = extract_file("src/raw.rs", raw);
+    assert_safe_nodes(&nodes, "src/raw.rs");
+}
+
+#[test]
+fn fuzz_rust_deterministic_corpus_never_panics() {
+    for seed in 1..=12u64 {
+        let input = format!(
+            "#[derive(Serialize)]\npub struct F {{ pub id: String }}\n{}\n",
+            fuzz_text(seed, 260)
+        );
+        let nodes = extract_file("src/fuzz.rs", &input);
+        assert_safe_nodes(&nodes, "src/fuzz.rs");
+    }
+}
+
+// ----- Python ---------------------------------------------------------------
+
+#[test]
+fn adversarial_python_malformed_classes_decorators_and_calls() {
+    let inputs = [
+        "class Order(BaseModel):\n    id: int\n    bad: Optional[",
+        "class Broken(BaseModel):\n\tdef weird(",
+        "@dataclass\nclass D:\n    x: str = Field(",
+        "@\nclass X(\n",
+        "os.getenv(\"UNCLOSED",
+        "os.environ[",
+        "q = \"SELECT id FROM users WHERE name = 'unterminated",
+        "b'\\\\x'\n\"\"\"unclosed triple",
+        "@app.get(\"/api/orders/{id}\"\nasync def get_order(",
+        "from pydantic import BaseModel\nclass X(BaseModel):\n    email: str = Field(alias=\"\\é😀\"\n    id: int",
+    ];
+    for input in inputs {
+        let nodes = extract_file("app/broken.py", input);
+        assert_safe_nodes(&nodes, "app/broken.py");
+    }
+}
+
+#[test]
+fn adversarial_python_escaped_multibyte_strings_are_safe() {
+    let src = r##"
+from fastapi import FastAPI
+from pydantic import BaseModel, Field
+
+app = FastAPI()
+
+@app.get("/api/\\é😀/{id}")
+async def get_thing(id: int):
+    return os.getenv("THING_URL", "\\é😀")
+
+class Profile(BaseModel):
+    name: str = "\\é😀"
+    nickname: str = Field(alias="nick\\é")
+"##;
+    let nodes = extract_file("app/escaped.py", src);
+    assert_safe_nodes(&nodes, "app/escaped.py");
+    let name = nodes
+        .iter()
+        .find(|n| n.kind == NodeKind::JsonField && n.name.ends_with(".name"))
+        .expect("Profile field should be extracted");
+    assert_eq!(name.detail, "str");
+    assert!(nodes
+        .iter()
+        .any(|n| n.kind == NodeKind::EnvRead && n.name == "THING_URL"));
+}
+
+#[test]
+fn adversarial_python_deep_annotations_and_unicode_fields() {
+    let mut ty = String::from("str");
+    for _ in 0..80 {
+        ty = format!("Optional[list[{ty}]]");
+    }
+    let src = format!(
+        "from pydantic import BaseModel\nclass Deep(BaseModel):\n    value: {ty}\n    π: int\n"
+    );
+    let nodes = extract_file("app/deep.py", &src);
+    assert_safe_nodes(&nodes, "app/deep.py");
+    if let Some(value) = nodes
+        .iter()
+        .find(|n| n.kind == NodeKind::JsonField && n.name == "Deep.value")
+    {
+        assert!(value.detail.starts_with("Optional[list["));
+    }
+    let long_indent = format!("class Long(BaseModel):\n{}id: int\n", " ".repeat(500));
+    let nodes = extract_file("app/long_indent.py", &long_indent);
+    assert_safe_nodes(&nodes, "app/long_indent.py");
+}
+
+#[test]
+fn adversarial_python_malformed_routes_env_and_sql_strings() {
+    let inputs = [
+        "from fastapi import FastAPI\napp = FastAPI()\n@app.get(\"/api/items/{id}\", methods=[\"GET\", 123]\nasync def f(): ...",
+        "os.environ.get(\"A\\é😀\",", 
+        "x = 'SELECT id, name FROM users WHERE name = \"unterminated"
+        ,
+        "class X(BaseModel):\n    a: int = Field(default=(\n",
+        "from pydantic import BaseModel\nclass X(BaseModel):\n    field_name: \n",
+    ];
+    for input in inputs {
+        let nodes = extract_file("app/malformed.py", input);
+        assert_safe_nodes(&nodes, "app/malformed.py");
+    }
+}
+
+#[test]
+fn fuzz_python_deterministic_corpus_never_panics() {
+    for seed in 1..=12u64 {
+        let input = format!(
+            "from pydantic import BaseModel\nclass F(BaseModel):\n    id: int\n{}\n",
+            fuzz_text(seed, 240)
+        );
+        let nodes = extract_file("app/fuzz.py", &input);
+        assert_safe_nodes(&nodes, "app/fuzz.py");
+    }
+}
+
+// ----- Go -------------------------------------------------------------------
+
+#[test]
+fn adversarial_go_malformed_structs_and_tags() {
+    let inputs = [
+        "package models\ntype Order struct {\n ID string `json:\"id\"\n Name string `json:\"name`\n Bad string `json:\n}",
+        "package models\ntype Unclosed struct {\n A string `json:\"a\"`",
+        "package models\ntype Broken struct {\n A string `json:\"\\é😀\"`\n B string `json:\"x\" malformed`\n}",
+        "package models\ntype Empty struct {\n}",
+        "package main\nfunc main() { http.HandleFunc(\"/api/orders/\", handler",
+        "package main\nfunc f() { r.GET(\"/api/é/😀/{id}\", h) }",
+        "package main\ntype X struct {\n F func(a int) `json:\"f\"`\n}",
+        "package models\n// é😀 `unterminated tag\ntype Y struct { A string `json:\"a\"` }",
+    ];
+    for input in inputs {
+        let nodes = extract_file("models/broken.go", input);
+        assert_safe_nodes(&nodes, "models/broken.go");
+    }
+    let valid = r##"
+package models
+
+type Good struct {
+    ID string `json:"id"`
+}
+"##;
+    let nodes = extract_file("models/good.go", valid);
+    assert_eq!(go_field(&nodes, "Good.id").detail, "string");
+}
+
+#[test]
+fn adversarial_go_embedded_cycles_and_deep_chains_terminate() {
+    let cycles = r##"
+package models
+
+type A struct {
+    B
+}
+
+type B struct {
+    A
+}
+
+type Self struct {
+    *Self
+    Name string `json:"name"`
+}
+"##;
+    let nodes = extract_file("models/cycles.go", cycles);
+    assert_safe_nodes(&nodes, "models/cycles.go");
+    assert_eq!(go_field(&nodes, "Self.name").detail, "string");
+
+    let mut chain = String::from("package models\n\n");
+    chain.push_str("type L0 struct {\n    Value string `json:\"value\"`\n}\n");
+    for i in 1..=40 {
+        chain.push_str(&format!("type L{i} struct {{\n    L{}\n}}\n", i - 1));
+    }
+    let nodes = extract_file("models/chain.go", &chain);
+    assert_safe_nodes(&nodes, "models/chain.go");
+}
+
+#[test]
+fn adversarial_go_malformed_routes_and_unicode_paths() {
+    let inputs = [
+        "package main\nfunc f() { r.POST(\n",
+        "package main\nfunc f() { r.PUT(\"\" , h) }",
+        "package main\nfunc f() { r.DELETE(\"\\é😀\", h) }",
+        "package main\nfunc f() { http.HandleFunc(\"\", h); http.HandleFunc(\"/api/orders/{id}\" }",
+        "package main\ntype X struct { `json:\"a\"` }",
+    ];
+    for input in inputs {
+        let nodes = extract_file("svc/routes.go", input);
+        assert_safe_nodes(&nodes, "svc/routes.go");
+    }
+}
+
+#[test]
+fn fuzz_go_deterministic_corpus_never_panics() {
+    for seed in 1..=12u64 {
+        let input = format!(
+            "package models\ntype F struct {{ ID string `json:\"id\"` }}\n{}\n",
+            fuzz_text(seed, 240)
+        );
+        let nodes = extract_file("svc/fuzz.go", &input);
+        assert_safe_nodes(&nodes, "svc/fuzz.go");
+    }
+}
+
+// ----- SQL ------------------------------------------------------------------
+
+#[test]
+fn adversarial_sql_unterminated_lexical_constructs() {
+    let inputs = [
+        "CREATE TABLE t (id INT, name TEXT -- trailing",
+        "CREATE TABLE t (id INT, name TEXT /* unclosed",
+        "SELECT 'unterminated FROM users;",
+        "CREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; ",
+        "ALTER TABLE users ADD COLUMN x TEXT DEFAULT 'it''s;",
+        "CREATE TABLE \"weird (id INT",
+        "CREATE TABLE t (id INT DEFAULT '\\\\é😀);",
+        "ALTER TABLE t RENAME COLUMN \"unterminated TO x;",
+        "/* /* nested */ CREATE TABLE hidden (id INT);",
+    ];
+    for input in inputs {
+        let nodes = extract_file("migrations/broken.sql", input);
+        assert_safe_nodes(&nodes, "migrations/broken.sql");
+    }
+}
+
+#[test]
+fn adversarial_sql_unicode_and_control_boundaries() {
+    let inputs = vec![
+        "CREATE TABLE \"é😀\" (\"ïd\" INT, name TEXT);".to_string(),
+        "CREATE TABLE t (id INT); -- é😀 comment\nALTER TABLE t ADD COLUMN label TEXT;".to_string(),
+        "CREATE TABLE t (\u{0}id INT, name TEXT);\nCREATE TABLE ok (id INT);".to_string(),
+        "CREATE TABLE t (id INT DEFAULT 1);\r\nALTER TABLE t ADD COLUMN x TEXT;\r\n".to_string(),
+    ];
+    for input in &inputs {
+        let nodes = extract_file("migrations/unicode.sql", input);
+        assert_safe_nodes(&nodes, "migrations/unicode.sql");
+    }
+    let nodes = extract_file("migrations/unicode.sql", &inputs[2]);
+    assert_eq!(column_node(&nodes, "ok.id").detail, "INT");
+}
+
+#[test]
+fn adversarial_sql_deep_nesting_and_huge_ddl() {
+    let mut wide = String::from("CREATE TABLE wide (\n");
+    for i in 0..200 {
+        wide.push_str(&format!("  c{i} INT,\n"));
+    }
+    wide.push_str("  last TEXT\n);\n");
+    let nodes = extract_file("migrations/wide.sql", &wide);
+    assert_safe_nodes(&nodes, "migrations/wide.sql");
+    assert_eq!(column_node(&nodes, "wide.c0").detail, "INT");
+    assert_eq!(column_node(&nodes, "wide.c199").detail, "INT");
+    assert_eq!(column_node(&nodes, "wide.last").detail, "TEXT");
+    assert_eq!(
+        nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::Column && n.name.starts_with("wide."))
+            .count(),
+        201
+    );
+
+    let deep_select = format!("SELECT {}1{} FROM t;\n", "(".repeat(200), ")".repeat(200));
+    let nodes = extract_file("migrations/deep_select.sql", &deep_select);
+    assert_safe_nodes(&nodes, "migrations/deep_select.sql");
+
+    let deep_default = format!(
+        "CREATE TABLE deep (id INT DEFAULT {}1{});\n",
+        "(".repeat(200),
+        ")".repeat(200)
+    );
+    let nodes = extract_file("migrations/deep_default.sql", &deep_default);
+    assert_safe_nodes(&nodes, "migrations/deep_default.sql");
+    assert_eq!(column_node(&nodes, "deep.id").shape, "present");
+
+    let long_ident = format!("CREATE TABLE big (id INT, {} TEXT);\n", "a".repeat(4000));
+    let nodes = extract_file("migrations/long_ident.sql", &long_ident);
+    assert_safe_nodes(&nodes, "migrations/long_ident.sql");
+    assert!(nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Column)
+        .all(|n| n.name.len() <= seam_core::ir::MAX_NAME_BYTES));
+}
+
+#[test]
+fn adversarial_sql_alter_and_drop_chains_on_unknown_tables() {
+    let src = r##"
+ALTER TABLE ghost RENAME TO phantom;
+ALTER TABLE ghost DROP COLUMN x;
+ALTER TABLE ghost RENAME COLUMN a TO b;
+ALTER TABLE ghost ADD COLUMN IF NOT EXISTS c TEXT;
+ALTER TABLE ghost ALTER COLUMN d SET NOT NULL;
+ALTER TABLE ghost ALTER COLUMN e DROP NOT NULL;
+DROP TABLE ghost;
+DROP TABLE IF EXISTS phantom CASCADE;
+ALTER TABLE orders RENAME TO orders_v2;
+ALTER TABLE orders_v2 ADD COLUMN code TEXT;
+"##;
+    let nodes = extract_file("migrations/chains.sql", src);
+    assert_safe_nodes(&nodes, "migrations/chains.sql");
+    for node in nodes.iter().filter(|n| n.kind == NodeKind::Column) {
+        if node.name.starts_with("ghost.") {
+            assert!(
+                !node.shape.is_empty(),
+                "ghost column must carry a shape: {node:?}"
+            );
+        }
+    }
+    assert_eq!(column_node(&nodes, "orders_v2.code").detail, "TEXT");
+}
+
+#[test]
+fn fuzz_sql_deterministic_corpus_never_panics() {
+    for seed in 1..=12u64 {
+        let input = format!(
+            "CREATE TABLE f (id INT, name TEXT);\n{}\n",
+            fuzz_text(seed, 260)
+        );
+        let nodes = extract_file("migrations/fuzz.sql", &input);
+        assert_safe_nodes(&nodes, "migrations/fuzz.sql");
+    }
+}
+
+// ----- Prisma ---------------------------------------------------------------
+
+#[test]
+fn adversarial_prisma_malformed_models_and_attributes() {
+    let inputs = [
+        "model Broken {",
+        "model X { id @id }",
+        "model Y { a String @map(\"unterminated)\n}",
+        "model Z { id Int @@map(\"unterminated }\n}",
+        "model Empty {}\nmodel Garbage {\n  id\n  @@index([",
+        "model A { id Int @map(\"\\é😀\") }",
+        "// model Fake { id Int }\nmodel Real {\n  id Int\n}",
+    ];
+    for input in inputs {
+        let nodes = extract_file("prisma/broken.prisma", input);
+        assert_safe_nodes(&nodes, "prisma/broken.prisma");
+    }
+
+    let valid_then_broken = r##"
+model Good {
+  id Int @id
+  email String @map("email_addr")
+}
+
+model Broken {
+  id
+"##;
+    let nodes = extract_file("prisma/good.prisma", valid_then_broken);
+    assert_safe_nodes(&nodes, "prisma/good.prisma");
+    assert_eq!(column_node(&nodes, "good.id").detail, "Int");
+    assert_eq!(column_node(&nodes, "good.email_addr").detail, "String");
+}
+
+#[test]
+fn adversarial_prisma_deep_unclosed_models_and_long_lines() {
+    let mut deep = String::new();
+    for i in 0..25 {
+        deep.push_str(&format!("model M{i} {{\n"));
+    }
+    let nodes = extract_file("prisma/unclosed.prisma", &deep);
+    assert_safe_nodes(&nodes, "prisma/unclosed.prisma");
+
+    let long = format!("model L {{\n  x {}\n}}\n", "A".repeat(5000));
+    let nodes = extract_file("prisma/long.prisma", &long);
+    assert_safe_nodes(&nodes, "prisma/long.prisma");
+    assert!(nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Column)
+        .all(|n| n.detail.len() <= seam_core::ir::MAX_DETAIL_BYTES));
+}
+
+#[test]
+fn fuzz_prisma_deterministic_corpus_never_panics() {
+    for seed in 1..=12u64 {
+        let input = format!("model F {{\n  id Int @id\n}}\n{}\n", fuzz_text(seed, 220));
+        let nodes = extract_file("prisma/fuzz.prisma", &input);
+        assert_safe_nodes(&nodes, "prisma/fuzz.prisma");
+    }
+}
+
+// ----- Env / Compose --------------------------------------------------------
+
+#[test]
+fn adversarial_env_malformed_lines_and_secret_safety() {
+    let mut src = String::from(
+        r##"# comment
+=missing
+FOO
+1BAD=x
+export=not_export
+export   GOOD_KEY=super-secret-value-123
+export	TAB_KEY=	secret
+"QUOTED_KEY"="secret"
+'single' = x
+UNTERMINATED="still secret
+EMPTY_VALUE=
+UNICODE_KEY_é=secret
+GOOD2=ok
+"##,
+    );
+    src.push_str("\0NULLKEY=secret\n");
+    let nodes = extract_file(".env.example", &src);
+    assert_safe_nodes(&nodes, ".env.example");
+    let keys: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::EnvKey)
+        .map(|n| n.name.as_str())
+        .collect();
+    for expected in [
+        "GOOD_KEY",
+        "TAB_KEY",
+        "QUOTED_KEY",
+        "single",
+        "UNTERMINATED",
+        "EMPTY_VALUE",
+        "GOOD2",
+    ] {
+        assert!(
+            keys.contains(&expected),
+            "missing env key {expected}: {keys:?}"
+        );
+    }
+    for rejected in ["1BAD", "UNICODE_KEY_é", "NULLKEY", "=missing", "FOO"] {
+        assert!(
+            !keys.contains(&rejected),
+            "invalid env key {rejected} leaked: {keys:?}"
+        );
+    }
+    for node in &nodes {
+        assert!(
+            node.detail.is_empty(),
+            "env values must never be stored: {node:?}"
+        );
+        assert!(node.shape.is_empty() || node.shape == "env-file");
+        assert!(!node.name.contains("secret"));
+        assert!(!node.shape.contains("secret"));
+    }
+}
+
+#[test]
+fn adversarial_env_compose_malformed_yaml_and_inline_forms() {
+    let src = r##"
+services:
+  app:
+    environment:
+      API_KEY: topsecret
+      - LIST_KEY=abc
+      WEIRD KEY: nope
+      9BAD: x
+    ports:
+      - "8080:80"
+  other:
+    environment: [A=1, B=2, 3BAD=, C]
+  third:
+    environment: {D: "secret", E: 1}
+  fourth:
+    environment: "unterminated
+  fifth:
+    environment:
+"##;
+    let nodes = extract_file("docker-compose.yml", src);
+    assert_safe_nodes(&nodes, "docker-compose.yml");
+    let keys: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::EnvKey)
+        .map(|n| n.name.as_str())
+        .collect();
+    for expected in ["API_KEY", "LIST_KEY", "A", "B", "C", "D", "E"] {
+        assert!(
+            keys.contains(&expected),
+            "missing compose key {expected}: {keys:?}"
+        );
+    }
+    for rejected in ["WEIRD", "9BAD", "3BAD", "ports"] {
+        assert!(
+            !keys.contains(&rejected),
+            "invalid compose key {rejected} leaked: {keys:?}"
+        );
+    }
+    for node in &nodes {
+        assert!(
+            node.detail.is_empty(),
+            "compose values must never be stored: {node:?}"
+        );
+        assert!(!node.name.contains("secret"));
+        assert!(!node.detail.contains("secret"));
+    }
+}
+
+#[test]
+fn adversarial_env_huge_values_are_never_retained() {
+    let value = "SECRET_".repeat(20_000);
+    let src = format!("LONG_KEY={value}\nNEXT=1\n");
+    let nodes = extract_file(".env", &src);
+    assert_safe_nodes(&nodes, ".env");
+    let keys: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(keys, vec!["LONG_KEY", "NEXT"]);
+    for node in &nodes {
+        assert!(node.detail.is_empty());
+        assert!(!node.id.contains("SECRET_"));
+    }
+}
+
+#[test]
+fn fuzz_env_and_compose_deterministic_corpus_never_panics() {
+    for seed in 1..=12u64 {
+        let input = format!("BASE_KEY=1\n{}", fuzz_text(seed, 260));
+        let env_nodes = extract_file(".env.fuzz", &input);
+        assert_safe_nodes(&env_nodes, ".env.fuzz");
+        for node in &env_nodes {
+            assert!(node.detail.is_empty());
+        }
+        let yaml = format!(
+            "services:\n  app:\n    environment:\n{}",
+            fuzz_text(seed * 31, 200)
+        );
+        let compose_nodes = extract_file("docker-compose.yml", &yaml);
+        assert_safe_nodes(&compose_nodes, "docker-compose.yml");
+        for node in &compose_nodes {
+            assert!(node.detail.is_empty());
+        }
+    }
+}
+
+// ----- GraphQL --------------------------------------------------------------
+
+#[test]
+fn adversarial_graphql_unterminated_strings_and_escaped_multibyte() {
+    let inputs = [
+        "type Query { a: String } # ok\n\"\"\"unterminated block description",
+        "enum E { A B \"unterminated",
+        "type Z { d: String @skip(if: true }",
+        "type Y { c: String @deprecated(reason: \"\\é😀\") }",
+        "input Filter { a: [String!",
+        "scalar DateTime @specifiedBy(url: \"\\é😀\")",
+        "type Broken { field: String @weird(one: [1, 2, 3, \"\\é😀\"",
+    ];
+    for input in inputs {
+        let nodes = extract_file("schema/broken.graphql", input);
+        assert_safe_nodes(&nodes, "schema/broken.graphql");
+    }
+}
+
+#[test]
+fn adversarial_graphql_deep_list_types_and_weird_scalars() {
+    let deep = format!(
+        "type Deep {{\n  value: {}String{}!\n}}\n",
+        "[".repeat(150),
+        "]".repeat(150)
+    );
+    let nodes = extract_file("schema/deep.graphql", &deep);
+    assert_safe_nodes(&nodes, "schema/deep.graphql");
+    assert_eq!(graphql_field(&nodes, "Deep.value").detail, "unknown[]");
+
+    let weird = r##"
+scalar WeirdScalar @specifiedBy(url: "https://example.com")
+type Thing {
+  id: ID!
+  score: Float
+  enabled: Boolean!
+  meta: JSON
+  custom: WeirdScalar
+}
+"##;
+    let nodes = extract_file("schema/weird.graphql", weird);
+    assert_safe_nodes(&nodes, "schema/weird.graphql");
+    assert_eq!(graphql_field(&nodes, "WeirdScalar").detail, "WeirdScalar");
+    assert_eq!(graphql_field(&nodes, "Thing.meta").detail, "object");
+    assert_eq!(graphql_field(&nodes, "Thing.custom").detail, "WeirdScalar");
+}
+
+#[test]
+fn adversarial_graphql_malformed_enums_directives_and_extensions() {
+    let src = r##"
+type Ext { a: String @deprecated(reason: "x") }
+enum Weird {
+  A
+  B @deprecated
+  "str"
+  123
+  ...
+}
+extend type Ext @weird(
+union U =
+interface I { id: ID! @foo(bar: [1, 2
+"##;
+    let nodes = extract_file("schema/weird.graphql", src);
+    assert_safe_nodes(&nodes, "schema/weird.graphql");
+    assert!(
+        nodes
+            .iter()
+            .any(|n| n.kind == NodeKind::JsonField && n.name == "Weird" && n.shape == "enum"),
+        "enum marker should be extracted: {nodes:?}"
+    );
+    let enum_node = graphql_field(&nodes, "Weird");
+    assert!(enum_node.detail.contains('A'));
+    assert!(enum_node.detail.contains('B'));
+    assert_eq!(graphql_field(&nodes, "Ext.a").detail, "string");
+}
+
+#[test]
+fn fuzz_graphql_deterministic_corpus_never_panics() {
+    for seed in 1..=12u64 {
+        let input = format!("type F {{ id: ID! }}\n{}\n", fuzz_text(seed, 260));
+        let nodes = extract_file("schema/fuzz.graphql", &input);
+        assert_safe_nodes(&nodes, "schema/fuzz.graphql");
+    }
+}
+
+// ----- OpenAPI / Swagger ----------------------------------------------------
+
+#[test]
+fn adversarial_openapi_malformed_json_and_yaml() {
+    let json_inputs = [
+        "",
+        "{",
+        "{\"openapi\": \"3.0.0\", \"components\": {\"schemas\": {",
+        "null",
+        "[]",
+        "{\"openapi\":",
+        "{\"openapi\":\"3.0.0\",\"components\":{\"schemas\":{\"X\":{\"properties\":{\"a\":}}}}}",
+        "{\"openapi\":\"3.0.0\",\"components\":{\"schemas\":{\"X\":{\"type\":\"string\"}}}}} trailing",
+        "{\"swagger\":\"2.0\",\"definitions\":{\"X\":{\"properties\":{\"a\":{\"type\":\"string\"}}}}}",
+        "{\"openapi\":\"3.0.0\",\"components\":{\"schemas\":{\"X\":\"\\é😀\"}}}",
+    ];
+    for input in json_inputs {
+        let nodes = extract_file("openapi.json", input);
+        assert_safe_nodes(&nodes, "openapi.json");
+    }
+
+    let yaml_inputs = [
+        "openapi: 3.0.0\ncomponents:\n  schemas:\n    X:\n      properties:\n        a:\n",
+        "openapi: [unclosed\n",
+        "openapi: 3.0.0\ncomponents: {schemas: {X: {properties: {a: {type: string}}}}}\n",
+        "openapi: \"unterminated\n",
+        "openapi: 3.0.0\n\tcomponents:\n",
+        "openapi: 3.0.0\ncomponents:\n  schemas:\n    X: &anchor\n",
+        "openapi: 3.0.0\ncomponents:\n  schemas:\n    X:\n      description: |\n        multi\n        line\n      properties: {id: {type: integer}}\n",
+        "openapi: 3.0.0\ncomponents:\n  schemas:\n    X:\n      properties:\n        label: \"\\é😀\"\n",
+    ];
+    for input in yaml_inputs {
+        let nodes = extract_file("openapi.yaml", input);
+        assert_safe_nodes(&nodes, "openapi.yaml");
+    }
+}
+
+#[test]
+fn adversarial_openapi_deep_yaml_and_json_nesting_is_bounded() {
+    let mut yaml = String::from("openapi: 3.0.0\ncomponents:\n  schemas:\n    X:\n");
+    for i in 0..200 {
+        yaml.push_str(&" ".repeat(6 + i * 2));
+        yaml.push_str("a:\n");
+    }
+    let nodes = extract_file("openapi.yaml", &yaml);
+    assert_safe_nodes(&nodes, "openapi.yaml");
+
+    let deep_json = format!(
+        "{{\"openapi\":\"3.0.0\",\"components\":{{\"schemas\":{{\"X\":{}{}}}}}}}",
+        "[".repeat(500),
+        "]".repeat(500)
+    );
+    let nodes = extract_file("openapi.json", &deep_json);
+    assert_safe_nodes(&nodes, "openapi.json");
+}
+
+#[test]
+fn adversarial_openapi_cyclic_allof_and_refs_terminate() {
+    let src = r##"{
+  "openapi": "3.0.0",
+  "components": {
+    "schemas": {
+      "A": { "allOf": [ { "$ref": "#/components/schemas/B" } ] },
+      "B": { "allOf": [ { "$ref": "#/components/schemas/A" } ] },
+      "C": { "$ref": "#/components/schemas/C" },
+      "D": { "allOf": [ { "$ref": "#/components/schemas/E" }, { "$ref": "#/components/schemas/E" } ] },
+      "E": { "type": "object", "required": ["id"], "properties": { "id": { "type": "string" } } }
+    }
+  }
+}"##;
+    let nodes = extract_file("openapi.json", src);
+    assert_safe_nodes(&nodes, "openapi.json");
+    assert_eq!(openapi_field(&nodes, "E.id").detail, "string");
+    assert_eq!(openapi_field(&nodes, "E").shape, "schema");
+    assert_eq!(openapi_field(&nodes, "D.id").detail, "string");
+    assert_eq!(
+        nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::JsonField && n.name == "E.id")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn adversarial_openapi_malformed_schema_shapes() {
+    let src = r##"{
+  "openapi": "3.0.0",
+  "components": {
+    "schemas": {
+      "Odd": {
+        "type": { "bad": true },
+        "properties": {
+          "a": { "type": ["string", "null", 42] },
+          "b": { "enum": [1, "x", null] },
+          "c": { "$ref": "#/components/schemas/" }
+        }
+      },
+      "Empty": { "type": "object", "properties": [] },
+      "Good": {
+        "type": "object",
+        "required": "id",
+        "properties": { "id": { "type": "integer" } }
+      }
+    }
+  }
+}"##;
+    let nodes = extract_file("openapi.json", src);
+    assert_safe_nodes(&nodes, "openapi.json");
+    assert_eq!(openapi_field(&nodes, "Good.id").detail, "number | null");
+    assert_eq!(openapi_field(&nodes, "Odd.a").detail, "string | null");
+    assert_eq!(openapi_field(&nodes, "Empty").shape, "schema");
+}
+
+#[test]
+fn fuzz_openapi_deterministic_corpus_never_panics() {
+    for seed in 1..=12u64 {
+        let input = format!(
+            "{{\"openapi\":\"3.0.0\",\"components\":{{\"schemas\":{{\"X\":{{}}}}}}}}\n{}",
+            fuzz_text(seed, 240)
+        );
+        let nodes = extract_file("openapi.json", &input);
+        assert_safe_nodes(&nodes, "openapi.json");
+        let yaml = format!("openapi: 3.0.0\n{}", fuzz_text(seed * 17, 220));
+        let nodes = extract_file("openapi.yaml", &yaml);
+        assert_safe_nodes(&nodes, "openapi.yaml");
+    }
+}
+
+// ----- Protobuf -------------------------------------------------------------
+
+#[test]
+fn adversarial_proto_unterminated_and_escaped_lexemes() {
+    let inputs = [
+        "/* unterminated comment message X { string a = 1; }",
+        "syntax = \"proto3",
+        "message { string = ; }",
+        "message M { oneof x { string a = 1",
+        "enum E { A = 0; B = ; }",
+        "message M { map<string, }",
+        "message M { repeated group G = 1 { string a = 2; } }",
+        "message M { optional string a = 1 [deprecated = true",
+        "message M { string a = 1 [json_name = \"\\é😀\"]; }",
+        "\0\0 message M { string a = 1; }",
+    ];
+    for input in inputs {
+        let nodes = extract_file("proto/broken.proto", input);
+        assert_safe_nodes(&nodes, "proto/broken.proto");
+    }
+
+    let escaped = "syntax = \"proto3\";\noption java_package = \"\\é😀\";\nmessage M {\n  string a = 1 [json_name = \"\\é😀\"];\n  int64 count = 2;\n}\n";
+    let nodes = extract_file("proto/escaped.proto", escaped);
+    assert_safe_nodes(&nodes, "proto/escaped.proto");
+    assert_eq!(proto_field(&nodes, "M.a").detail, "string");
+    assert_eq!(proto_field(&nodes, "M.count").detail, "number");
+}
+
+#[test]
+fn adversarial_proto_deeply_nested_messages_is_bounded() {
+    let depth = 1000;
+    let mut src = String::new();
+    for i in 0..depth {
+        src.push_str(&format!("message M{i} {{\n"));
+    }
+    src.push_str("string leaf = 1;\n");
+    for _ in 0..depth {
+        src.push_str("}\n");
+    }
+    let nodes = extract_file("proto/deep.proto", &src);
+    assert_safe_nodes(&nodes, "proto/deep.proto");
+    assert_eq!(proto_field(&nodes, "M0").shape, "message");
+}
+
+#[test]
+fn adversarial_proto_malformed_fields_maps_oneofs_enums() {
+    let src = r##"
+syntax = "proto3";
+
+message M {
+  string ok = 1;
+  map<string, int64> meta = 2;
+  oneof choice {
+    string a = 3;
+    bytes b = 4;
+  }
+  enum Inner {
+    ZERO = 0;
+    ONE = 1;
+  }
+  repeated int32 nums = 5;
+}
+"##;
+    let nodes = extract_file("proto/mixed.proto", src);
+    assert_safe_nodes(&nodes, "proto/mixed.proto");
+    assert_eq!(proto_field(&nodes, "M").shape, "message");
+    assert_eq!(proto_field(&nodes, "M.ok").detail, "string");
+    assert_eq!(proto_field(&nodes, "M.meta").detail, "object");
+    assert_eq!(proto_field(&nodes, "M.a").detail, "string | null");
+    assert_eq!(proto_field(&nodes, "M.b").detail, "string | null");
+    assert_eq!(proto_field(&nodes, "M.choice").shape, "oneof");
+    assert_eq!(proto_field(&nodes, "M.choice").detail, "a|b");
+    assert_eq!(proto_field(&nodes, "M.Inner").detail, "ZERO|ONE");
+    assert_eq!(proto_field(&nodes, "M.nums").detail, "unknown[]");
+}
+
+#[test]
+fn fuzz_proto_deterministic_corpus_never_panics() {
+    for seed in 1..=12u64 {
+        let input = format!(
+            "syntax = \"proto3\";\nmessage F {{ string id = 1; }}\n{}\n",
+            fuzz_text(seed, 260)
+        );
+        let nodes = extract_file("proto/fuzz.proto", &input);
+        assert_safe_nodes(&nodes, "proto/fuzz.proto");
+    }
+}
+
+// ----- JSON Schema / Avro ---------------------------------------------------
+
+#[test]
+fn adversarial_json_schema_invalid_escapes_and_truncation() {
+    let inputs = [
+        "{\"a\": \"\\u12\"}",
+        "{\"a\": \"\\uD800\"}",
+        "{\"a\": \"\\uDC00\\uD800\"}",
+        "{\"a\": \"\\q\"}",
+        "{\"a\": \"\\é😀\"}",
+        "{\"a\": \"unterminated",
+        "{\"properties\": {\"a\": {\"type\": \"string\"}}",
+        "{\"a\": /* unterminated comment",
+        "{\"a\": // line comment with no newline",
+        "{\"title\":\"X\",\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]",
+        "\0\0",
+    ];
+    for input in inputs {
+        let nodes = extract_file("contracts/broken.schema.json", input);
+        assert_safe_nodes(&nodes, "contracts/broken.schema.json");
+        assert!(nodes.iter().all(|n| n.kind == NodeKind::JsonField));
+    }
+}
+
+#[test]
+fn adversarial_json_schema_weird_keywords_and_combinators() {
+    let deep_oneof = format!(
+        "{}{}",
+        "{\"oneOf\":[".repeat(60),
+        "{\"type\":\"string\"}".to_string() + &"]}".repeat(60)
+    );
+    let src = format!(
+        r##"{{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Thing",
+  "type": "object",
+  "required": "id",
+  "properties": {{
+    "id": {{"type": "integer"}},
+    "odd": {{"type": ["string", "null", 42]}},
+    "combo": {deep_oneof}
+  }}
+}}"##
+    );
+    let nodes = extract_file("contracts/thing.schema.json", &src);
+    assert_safe_nodes(&nodes, "contracts/thing.schema.json");
+    assert_eq!(schema_field(&nodes, "Thing").shape, "schema");
+    assert_eq!(schema_field(&nodes, "Thing.id").detail, "number | null");
+
+    let bom_comments = format!(
+        "\u{feff}{}",
+        r##"// generated contract
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BomThing",
+  "type": "object",
+  "required": ["id"],
+  "properties": {
+    "id": { "type": "string" },
+    "label": { "type": "string", "nullable": true },
+    "raw": { "type": "string", "default": "é😀" }
+  }
+}"##
+    );
+    let nodes = extract_file("contracts/bom.schema.json", &bom_comments);
+    assert_safe_nodes(&nodes, "contracts/bom.schema.json");
+    assert_eq!(schema_field(&nodes, "BomThing.id").detail, "string");
+    assert_eq!(
+        schema_field(&nodes, "BomThing.label").detail,
+        "string | null"
+    );
+}
+
+#[test]
+fn adversarial_avro_malformed_and_deep_unions() {
+    let inputs = [
+        "[]",
+        "{\"type\":\"record\",\"name\":\"R\"}",
+        "{\"type\":\"record\",\"name\":\"R\",\"fields\":\"not-an-array\"}",
+        "{\"type\":\"record\",\"name\":\"R\",\"fields\":[{\"name\":\"a\",\"type\":[\"null\",]}]}",
+        "{\"type\":\"record\",\"name\":\"R\",\"fields\":[\"not-a-field\",{\"type\":\"string\"}]}",
+        "{\"type\":\"record\",\"name\":123,\"fields\":[{\"name\":\"a\",\"type\":\"string\"}]}",
+        "{\"type\":\"record\",\"name\":\"R\",\"fields\":[{\"name\":\"a\",\"type\":{\"type\":\"bytes\",\"logicalType\":\"decimal\"}}]}",
+        "{\"type\":\"record\",\"name\":\"R\",\"fields\":[{\"name\":\"a\",\"type\":{\"type\":\"\\é😀\"}}]}",
+        "{\"type\":\"record\",\"name\":\"com.acme.\\é😀\",\"fields\":[{\"name\":\"id\",\"type\":\"long\"}]}",
+    ];
+    for input in inputs {
+        let nodes = extract_file("contracts/broken.avsc", input);
+        assert_safe_nodes(&nodes, "contracts/broken.avsc");
+    }
+
+    let deep_union = format!(
+        "{{\"type\":\"record\",\"name\":\"R\",\"fields\":[{{\"name\":\"deep\",\"type\":{}{}}}]}}",
+        "[\"null\",".repeat(90),
+        "\"string\"".to_string() + &"]".repeat(90)
+    );
+    let nodes = extract_file("contracts/deep_union.avsc", &deep_union);
+    assert_safe_nodes(&nodes, "contracts/deep_union.avsc");
+
+    let valid = r##"{
+  "type": "record",
+  "name": "com.acme.Order",
+  "fields": [
+    { "name": "id", "type": "long" },
+    { "name": "id", "type": "string" },
+    { "name": "deep", "type": { "type": "array", "items": {
+      "type": "record", "name": "Item", "fields": [
+        { "name": "sku", "type": "string" }
+      ]
+    } } },
+    "not-a-field"
+  ]
+}"##;
+    let nodes = extract_file("contracts/order.avsc", valid);
+    assert_safe_nodes(&nodes, "contracts/order.avsc");
+    assert_eq!(schema_field(&nodes, "Order.id").detail, "number");
+    assert_eq!(schema_field(&nodes, "Item.sku").detail, "string");
+}
+
+#[test]
+fn fuzz_json_schema_and_avro_deterministic_corpus_never_panics() {
+    for seed in 1..=12u64 {
+        let fragment = fuzz_text(seed, 200);
+        let js = format!(
+            "{{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"title\":\"F\",\"properties\":{{\"a\":\"{}\"}}}}",
+            fragment.replace('"', "")
+        );
+        let nodes = extract_file("contracts/fuzz.schema.json", &js);
+        assert_safe_nodes(&nodes, "contracts/fuzz.schema.json");
+        let avro = format!(
+            "{{\"type\":\"record\",\"name\":\"R\",\"fields\":[{{\"name\":\"a\",\"type\":\"{}\"}}]}}",
+            fragment.replace('"', "")
+        );
+        let nodes = extract_file("contracts/fuzz.avsc", &avro);
+        assert_safe_nodes(&nodes, "contracts/fuzz.avsc");
+    }
+}
+
+// ----- Cross-extractor dispatch / boundary fuzzing --------------------------
+
+#[test]
+fn adversarial_all_extractors_survive_empty_and_binary_garbage() {
+    let files = [
+        "web/x.ts",
+        "src/x.rs",
+        "app/x.py",
+        "svc/x.go",
+        "migrations/x.sql",
+        "prisma/schema.prisma",
+        ".env.example",
+        "docker-compose.yml",
+        "schema.graphql",
+        "openapi.json",
+        "openapi.yaml",
+        "orders.proto",
+        "contracts/x.schema.json",
+        "contracts/x.avsc",
+    ];
+    for file in files {
+        assert!(
+            extract_file(file, "").is_empty(),
+            "empty input must yield no nodes for {file}"
+        );
+        for garbage in ["\0\0\0", "\u{feff}", "   \n\t\n", "😀"] {
+            let nodes = extract_file(file, garbage);
+            assert_safe_nodes(&nodes, file);
+        }
+    }
+}
+
+#[test]
+fn adversarial_handles_content_sniffing_edge_cases() {
+    let openapi = r##"{"openapi":"3.0.0","components":{"schemas":{"X":{"type":"object","properties":{"id":{"type":"string"}}}}}}"##;
+    let nodes = extract_file("config/weird.json", openapi);
+    assert_safe_nodes(&nodes, "config/weird.json");
+    assert!(nodes.iter().all(|n| n.lang == "openapi"));
+    assert_eq!(openapi_field(&nodes, "X.id").detail, "string | null");
+
+    let schema = r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","title":"S","type":"object","properties":{"id":{"type":"string"}}}"##;
+    let nodes = extract_file("contracts/thing.schema.json", schema);
+    assert_safe_nodes(&nodes, "contracts/thing.schema.json");
+    assert!(nodes.iter().all(|n| n.lang == "json_schema"));
+
+    let proto_src = "message Upper { string id = 1; }";
+    let nodes = extract_file("contracts/ORDERS.PROTO", proto_src);
+    assert_safe_nodes(&nodes, "contracts/ORDERS.PROTO");
+    assert_eq!(proto_field(&nodes, "Upper.id").detail, "string");
+
+    let graphql_src = "type Upper { id: ID! }";
+    let nodes = extract_file("schema/UPPER.GQL", graphql_src);
+    assert_safe_nodes(&nodes, "schema/UPPER.GQL");
+    assert_eq!(graphql_field(&nodes, "Upper.id").detail, "string");
+
+    let avro_src = r##"{"type":"record","name":"R","fields":[{"name":"id","type":"long"}]}"##;
+    let nodes = extract_file("contracts/FUZZ.AVSC", avro_src);
+    assert_safe_nodes(&nodes, "contracts/FUZZ.AVSC");
+    assert_eq!(schema_field(&nodes, "R.id").detail, "number");
+
+    // Unknown extensions and unsupported contents must be ignored quietly.
+    assert!(extract_file("notes.unknown", openapi).is_empty());
+    assert!(extract_file(
+        "package.json",
+        r##"{"name":"pkg","properties":{"private":true}}"##
+    )
+    .is_empty());
+}

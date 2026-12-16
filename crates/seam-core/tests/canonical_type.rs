@@ -539,3 +539,217 @@ type Row struct {
         CanonicalType::Number
     );
 }
+
+// ---------------------------------------------------------------------------
+// Phase 10: adversarial / fuzz robustness for canonical type normalization
+// ---------------------------------------------------------------------------
+
+fn fuzz_type_corpus(seed: u64, len: usize) -> String {
+    const ALPHABET: &str = "abcXYZ019_<>{}\\[\\](),|?:;.*& \t\né😀\u{0}";
+    let chars: Vec<char> = ALPHABET.chars().collect();
+    let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut out = String::new();
+    for _ in 0..len {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        out.push(chars[((state >> 33) as usize) % chars.len()]);
+    }
+    out
+}
+
+fn all_type_parsers(raw: &str) -> [CanonicalType; 6] {
+    [
+        CanonicalType::from_rust(raw),
+        CanonicalType::from_ts(raw),
+        CanonicalType::from_python(raw),
+        CanonicalType::from_go(raw),
+        CanonicalType::from_sql(raw),
+        CanonicalType::from_lang("prisma", raw),
+    ]
+}
+
+#[test]
+fn canonical_type_malformed_strings_never_panic() {
+    let malformed = [
+        "",
+        " ",
+        "\0",
+        "Option<",
+        "Option<>",
+        "Option<String",
+        "Vec<Option<",
+        "Vec<>",
+        "Vec<String>>>>",
+        "Array<",
+        "Array<<String>>",
+        "Record<",
+        "Record<string,",
+        "list[",
+        "list[str",
+        "dict[str, int",
+        "Optional[",
+        "Optional[]",
+        "str |",
+        "| null",
+        "string || null",
+        "string | null | undefined | never",
+        "[]",
+        "[",
+        "***",
+        "*[]",
+        "TEXT[][",
+        "VARCHAR(",
+        "NUMERIC(10,",
+        "NUMERIC(10,2",
+        "HashMap<String, i32",
+        "&mut",
+        "&'a str",
+        "<T>",
+        "null",
+        "NULL\n",
+        " \t String \t ",
+        "\\é😀",
+        "String\0|null",
+    ];
+    for raw in malformed {
+        let results = all_type_parsers(raw);
+        for result in results {
+            assert!(!result.as_str().is_empty());
+            assert_eq!(result, result);
+        }
+    }
+}
+
+#[test]
+fn canonical_type_deeply_nested_wrappers_are_bounded() {
+    let depth = 500;
+    let inputs = [
+        format!("{}String{}", "Option<".repeat(depth), ">".repeat(depth)),
+        format!("{}u64{}", "Vec<".repeat(depth), ">".repeat(depth)),
+        format!("{}bool{}", "Array<".repeat(depth), ">".repeat(depth)),
+        format!("{}str{}", "Optional[".repeat(depth), "]".repeat(depth)),
+        format!("{}int{}", "list[".repeat(depth), "]".repeat(depth)),
+        format!("{}string{}", "*".repeat(depth), "[]".repeat(depth)),
+        format!("{}| null", "string".repeat(depth)),
+    ];
+    for input in inputs {
+        let first = all_type_parsers(&input);
+        let second = all_type_parsers(&input);
+        assert_eq!(first, second, "canonicalization must be deterministic");
+        for result in first {
+            assert!(!result.as_str().is_empty());
+        }
+    }
+}
+
+#[test]
+fn canonical_type_from_lang_unknown_languages_and_spellings() {
+    // Format-only extractors rely on the TypeScript fallback path.
+    for lang in [
+        "proto",
+        "avro",
+        "graphql",
+        "openapi",
+        "json_schema",
+        "",
+        "RUST",
+        "unknown-lang",
+    ] {
+        assert_eq!(
+            CanonicalType::from_lang(lang, "string | null"),
+            CanonicalType::from_ts("string | null")
+        );
+        assert_eq!(
+            CanonicalType::from_lang(lang, "unknown[]"),
+            CanonicalType::Array
+        );
+        assert_eq!(
+            CanonicalType::from_lang(lang, "object"),
+            CanonicalType::Object
+        );
+        assert_eq!(
+            CanonicalType::from_lang(lang, "boolean"),
+            CanonicalType::Boolean
+        );
+    }
+    assert_eq!(CanonicalType::from_lang("rust", ""), CanonicalType::Unknown);
+    assert_eq!(CanonicalType::from_lang("sql", ""), CanonicalType::Unknown);
+    assert_eq!(
+        CanonicalType::from_lang("python", "\0"),
+        CanonicalType::Unknown
+    );
+}
+
+#[test]
+fn canonical_type_deterministic_random_corpus_never_panics() {
+    let langs = [
+        "rust",
+        "ts",
+        "js",
+        "python",
+        "go",
+        "sql",
+        "prisma",
+        "proto",
+        "graphql",
+        "openapi",
+        "json_schema",
+        "avro",
+    ];
+    for seed in 1..=24u64 {
+        let raw = fuzz_type_corpus(seed, 96);
+        for lang in langs {
+            let a = CanonicalType::from_lang(lang, &raw);
+            let b = CanonicalType::from_lang(lang, &raw);
+            assert_eq!(a, b, "non-deterministic result for {lang} on {raw:?}");
+            assert!(!a.as_str().is_empty());
+        }
+        let results = all_type_parsers(&raw);
+        for result in results {
+            assert!(!result.as_str().is_empty());
+        }
+    }
+}
+
+#[test]
+fn canonical_type_extreme_length_inputs_stay_deterministic() {
+    let huge_plain = "String".repeat(20_000);
+    let huge_array = "[]".repeat(50_000);
+    let huge_union = "string | ".repeat(10_000) + "null";
+    let huge_padding = format!("   {}   ", "TEXT".repeat(15_000));
+    let nested = format!("{}String{}", "Option<".repeat(2_000), ">".repeat(2_000));
+    for raw in [huge_plain, huge_array, huge_union, huge_padding, nested] {
+        let a = all_type_parsers(&raw);
+        let b = all_type_parsers(&raw);
+        assert_eq!(a, b);
+        for result in a {
+            assert!(!result.as_str().is_empty());
+        }
+    }
+}
+
+#[test]
+fn sanitize_text_adversarial_controls_boundaries_and_limits() {
+    let adversarial = [
+        "\0\u{1}\u{2}abc\u{7}\u{1b}",
+        "é😀\u{0}日本語\n\tend",
+        &"é".repeat(500),
+        &format!("{}{}", "a".repeat(4096), "\u{0}"),
+    ];
+    for input in adversarial {
+        for max in [0usize, 1, 2, 3, 7, 64, 256, 1024] {
+            let out = sanitize_text(input, max);
+            assert!(out.len() <= max, "{} > {}", out.len(), max);
+            assert!(
+                !out.chars()
+                    .any(|c| c.is_control() && c != '\n' && c != '\t'),
+                "control character survived: {out:?}"
+            );
+            assert_eq!(out, sanitize_text(input, max));
+        }
+    }
+    assert_eq!(sanitize_text("\0\u{7}", 10), "");
+    assert_eq!(sanitize_text("abc\u{0}", 3), "abc");
+    assert_eq!(sanitize_text("éé", 3), "é");
+}
