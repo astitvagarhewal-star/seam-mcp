@@ -354,12 +354,11 @@ fn apply_runtime_chain(
                     let open = skip_insignificant(text, call.start);
                     let extra = if text.as_bytes().get(open) == Some(&b'{') {
                         parse_object_fields(text, open, ignores)
-                    } else if let Some(parsed) =
-                        parse_runtime_schema(text, open, ignores, known)
-                    {
+                    } else if let Some(parsed) = parse_runtime_schema(text, open, ignores, known) {
                         Some(parsed.fields)
                     } else {
-                        read_identifier(text, open).and_then(|(ident, _)| known.get(&ident).cloned())
+                        read_identifier(text, open)
+                            .and_then(|(ident, _)| known.get(&ident).cloned())
                     };
                     if let Some(extra) = extra {
                         merge_fields(&mut schema.fields, extra);
@@ -844,10 +843,7 @@ fn unquote_string_literal(token: &str) -> Option<String> {
     if t.len() >= 2 {
         let first = bytes[0];
         let last = bytes[t.len() - 1];
-        if matches!(
-            (first, last),
-            (b'"', b'"') | (b'\'', b'\'') | (b'`', b'`')
-        ) {
+        if matches!((first, last), (b'"', b'"') | (b'\'', b'\'') | (b'`', b'`')) {
             return Some(t[1..t.len() - 1].to_string());
         }
     }
@@ -857,8 +853,8 @@ fn unquote_string_literal(token: &str) -> Option<String> {
 fn drizzle_builder_type(builder: &str) -> Option<&'static str> {
     match builder {
         "serial" | "bigserial" | "smallserial" | "integer" | "int" | "int2" | "int4" | "int8"
-        | "bigint" | "smallint" | "real" | "doublePrecision" | "float4" | "float8"
-        | "numeric" | "decimal" | "money" | "year" => Some("number"),
+        | "bigint" | "smallint" | "real" | "doublePrecision" | "float4" | "float8" | "numeric"
+        | "decimal" | "money" | "year" => Some("number"),
         "text" | "varchar" | "char" | "uuid" | "timestamp" | "timestamptz" | "date" | "time"
         | "bytea" | "blob" | "citext" | "inet" | "cidr" | "macaddr" | "interval" | "xml"
         | "bit" | "varbit" => Some("string"),
@@ -910,9 +906,7 @@ fn parse_drizzle_column(expr: &str, fallback_key: &str) -> Option<(String, Strin
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| fallback_key.to_string())
         .to_lowercase();
-    let mut base = drizzle_builder_type(builder)
-        .unwrap_or(builder)
-        .to_string();
+    let mut base = drizzle_builder_type(builder).unwrap_or(builder).to_string();
     let mut nullable = true;
     let mut array = false;
     let mut pos = call.after;
@@ -981,23 +975,17 @@ fn extract_kysely(
         };
         interfaces.insert(name, collect_kysely_members(body, bytes));
     });
-    run_query(
-        language,
-        root,
-        bytes,
-        "(type_alias_declaration) @t",
-        |n| {
-            let Some(name) = n.child_by_field_name("name").map(|x| text_of(x, bytes)) else {
-                return;
-            };
-            let Some(value) = n.child_by_field_name("value") else {
-                return;
-            };
-            if matches!(value.kind(), "object_type" | "object") {
-                interfaces.insert(name, collect_kysely_members(value, bytes));
-            }
-        },
-    );
+    run_query(language, root, bytes, "(type_alias_declaration) @t", |n| {
+        let Some(name) = n.child_by_field_name("name").map(|x| text_of(x, bytes)) else {
+            return;
+        };
+        let Some(value) = n.child_by_field_name("value") else {
+            return;
+        };
+        if matches!(value.kind(), "object_type" | "object") {
+            interfaces.insert(name, collect_kysely_members(value, bytes));
+        }
+    });
     run_query(language, root, bytes, "(interface_declaration) @i", |n| {
         let Some(name) = n.child_by_field_name("name").map(|x| text_of(x, bytes)) else {
             return;
@@ -1013,34 +1001,28 @@ fn extract_kysely(
         };
         emit_kysely_database(file, lang, body, bytes, &ignores, &interfaces, out);
     });
-    run_query(
-        language,
-        root,
-        bytes,
-        "(type_alias_declaration) @t",
-        |n| {
-            let Some(name) = n.child_by_field_name("name").map(|x| text_of(x, bytes)) else {
-                return;
-            };
-            if name != "Database" && name != "DB" {
-                return;
-            }
-            if ignores.is_ignored(n.start_position().row as u32 + 1) {
-                return;
-            }
-            let Some(value) = n.child_by_field_name("value") else {
-                return;
-            };
-            let body = if value.kind() == "type_annotation" {
-                value.named_child(0).unwrap_or(value)
-            } else {
-                value
-            };
-            if matches!(body.kind(), "object_type" | "object") {
-                emit_kysely_database(file, lang, body, bytes, &ignores, &interfaces, out);
-            }
-        },
-    );
+    run_query(language, root, bytes, "(type_alias_declaration) @t", |n| {
+        let Some(name) = n.child_by_field_name("name").map(|x| text_of(x, bytes)) else {
+            return;
+        };
+        if name != "Database" && name != "DB" {
+            return;
+        }
+        if ignores.is_ignored(n.start_position().row as u32 + 1) {
+            return;
+        }
+        let Some(value) = n.child_by_field_name("value") else {
+            return;
+        };
+        let body = if value.kind() == "type_annotation" {
+            value.named_child(0).unwrap_or(value)
+        } else {
+            value
+        };
+        if matches!(body.kind(), "object_type" | "object") {
+            emit_kysely_database(file, lang, body, bytes, &ignores, &interfaces, out);
+        }
+    });
 }
 
 fn emit_kysely_database(
@@ -1393,8 +1375,8 @@ fn handle_call(
                 continue;
             };
             let expr = &text[value.start_byte()..value.end_byte()];
-            let (col, detail) =
-                parse_drizzle_column(expr, &raw_key).unwrap_or_else(|| (raw_key.to_lowercase(), "unknown".to_string()));
+            let (col, detail) = parse_drizzle_column(expr, &raw_key)
+                .unwrap_or_else(|| (raw_key.to_lowercase(), "unknown".to_string()));
             out.push(ContractNode::new(
                 NodeKind::Column,
                 lang,

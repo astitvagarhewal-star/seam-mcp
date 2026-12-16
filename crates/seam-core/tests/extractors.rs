@@ -5819,3 +5819,993 @@ type Hidden struct {
     let nodes = extract_file("models/hidden.go", src);
     assert!(nodes.iter().all(|n| n.kind != NodeKind::JsonField));
 }
+
+// ---------------------------------------------------------------------------
+// Rust: Diesel table!, SeaORM entities, Serde/Validator edge cases
+// ---------------------------------------------------------------------------
+
+fn rust_field<'a>(
+    nodes: &'a [seam_core::ir::ContractNode],
+    name: &str,
+) -> &'a seam_core::ir::ContractNode {
+    nodes
+        .iter()
+        .find(|n| n.kind == NodeKind::JsonField && n.name == name)
+        .unwrap_or_else(|| {
+            panic!(
+                "missing Rust JSON field `{name}`; got: {:?}",
+                nodes
+                    .iter()
+                    .filter(|n| n.kind == NodeKind::JsonField)
+                    .map(|n| &n.name)
+                    .collect::<Vec<_>>()
+            )
+        })
+}
+
+fn rust_json_names(nodes: &[seam_core::ir::ContractNode]) -> Vec<&str> {
+    nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::JsonField)
+        .map(|n| n.name.as_str())
+        .collect()
+}
+
+#[test]
+fn diesel_table_macro_extracts_canonical_column_types() {
+    let src = r#"
+diesel::table! {
+    users (id) {
+        id -> Int4,
+        email -> Varchar,
+        display_name -> Text,
+        age -> Int8,
+        score -> Float8,
+        active -> Bool,
+        external_id -> Uuid,
+        created_at -> Timestamp,
+        metadata -> Jsonb,
+        note -> Nullable<Text>,
+        balance -> Nullable<Numeric>,
+        small -> Int2,
+        ratio -> Float4,
+        born_on -> Date,
+        avatar -> Bytea,
+    }
+}
+"#;
+    let nodes = extract_file("backend/src/schema.rs", src);
+    assert_eq!(column_node(&nodes, "users.id").detail, "number");
+    assert_eq!(column_node(&nodes, "users.email").detail, "string");
+    assert_eq!(column_node(&nodes, "users.display_name").detail, "string");
+    assert_eq!(column_node(&nodes, "users.age").detail, "number");
+    assert_eq!(column_node(&nodes, "users.score").detail, "number");
+    assert_eq!(column_node(&nodes, "users.active").detail, "boolean");
+    assert_eq!(column_node(&nodes, "users.external_id").detail, "string");
+    assert_eq!(column_node(&nodes, "users.created_at").detail, "string");
+    assert_eq!(column_node(&nodes, "users.metadata").detail, "object");
+    assert_eq!(column_node(&nodes, "users.note").detail, "string | null");
+    assert_eq!(column_node(&nodes, "users.balance").detail, "number | null");
+    assert_eq!(column_node(&nodes, "users.small").detail, "number");
+    assert_eq!(column_node(&nodes, "users.ratio").detail, "number");
+    assert_eq!(column_node(&nodes, "users.born_on").detail, "string");
+    assert_eq!(column_node(&nodes, "users.avatar").detail, "string");
+    assert!(nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Column)
+        .all(|n| n.lang == "rust" && n.shape == "present"));
+}
+
+#[test]
+fn diesel_table_macro_handles_schema_prefix_and_missing_pk_list() {
+    let src = r#"
+table! {
+    public.orders (id) {
+        id -> Int4,
+    }
+}
+
+table! {
+    audit_log {
+        entry -> Text,
+        at -> Timestamptz,
+    }
+}
+"#;
+    let nodes = extract_file("src/schema.rs", src);
+    assert_eq!(column_node(&nodes, "orders.id").detail, "number");
+    assert_eq!(column_node(&nodes, "audit_log.entry").detail, "string");
+    assert_eq!(column_node(&nodes, "audit_log.at").detail, "string");
+    assert_absent(&nodes, "public.orders.id");
+}
+
+#[test]
+fn diesel_table_macro_array_and_nested_nullable_types() {
+    let src = r#"
+table! {
+    posts (id) {
+        id -> Int4,
+        tags -> Array<Text>,
+        maybe_tags -> Nullable<Array<Text>>,
+        scores -> Array<Int4>,
+        nullable_elements -> Array<Nullable<Text>>,
+        matrix -> Array<Array<Int4>>,
+        unsigned_count -> Unsigned<BigInt>,
+    }
+}
+"#;
+    let nodes = extract_file("src/schema.rs", src);
+    assert_eq!(column_node(&nodes, "posts.tags").detail, "unknown[]");
+    assert_eq!(
+        column_node(&nodes, "posts.maybe_tags").detail,
+        "unknown[] | null"
+    );
+    assert_eq!(column_node(&nodes, "posts.scores").detail, "unknown[]");
+    assert_eq!(
+        column_node(&nodes, "posts.nullable_elements").detail,
+        "unknown[]"
+    );
+    assert_eq!(column_node(&nodes, "posts.matrix").detail, "unknown[]");
+    assert_eq!(column_node(&nodes, "posts.unsigned_count").detail, "number");
+}
+
+#[test]
+fn diesel_sql_name_attributes_override_table_and_column_names() {
+    let src = r#"
+table! {
+    #[sql_name = "accounts"]
+    legacy_users (id) {
+        #[sql_name = "user_id"]
+        id -> Int4,
+        #[max_length = 255]
+        #[sql_name = "email_address"]
+        email -> Varchar,
+        plain -> Bool,
+    }
+}
+"#;
+    let nodes = extract_file("src/schema.rs", src);
+    assert_eq!(column_node(&nodes, "accounts.user_id").detail, "number");
+    assert_eq!(
+        column_node(&nodes, "accounts.email_address").detail,
+        "string"
+    );
+    assert_eq!(column_node(&nodes, "accounts.plain").detail, "boolean");
+    assert_absent(&nodes, "legacy_users.id");
+    assert_absent(&nodes, "accounts.email");
+    assert_absent(&nodes, "accounts.id");
+}
+
+#[test]
+fn diesel_table_macro_comments_and_malformed_content_are_safe() {
+    let src = r#"
+table! {
+    // a comment with a stray { and , arrow ->
+    users (id) {
+        id -> Int4, // primary key
+        /* block comment with -> Fake and } */
+        name -> Text,
+        note -> Nullable<Text>, // trailing comment
+    }
+}
+"#;
+    let nodes = extract_file("src/schema.rs", src);
+    assert_eq!(column_node(&nodes, "users.id").detail, "number");
+    assert_eq!(column_node(&nodes, "users.name").detail, "string");
+    assert_eq!(column_node(&nodes, "users.note").detail, "string | null");
+    assert_absent(&nodes, "users.Fake");
+    assert_absent(&nodes, "users.primary");
+    // Malformed content must not panic.
+    let broken = "table! { users (id) { id -> Nullable< }}}}";
+    let _ = extract_file("src/broken.rs", broken);
+    let broken2 = "table! {";
+    let _ = extract_file("src/broken2.rs", broken2);
+}
+
+#[test]
+fn diesel_table_macro_line_numbers_and_table_mismatch_matches_sql() {
+    let src = "diesel::table! {\n    widgets (id) {\n        id -> Int4,\n        label -> Nullable<Text>,\n    }\n}\n";
+    let nodes = extract_file("src/schema.rs", src);
+    assert_eq!(column_node(&nodes, "widgets.id").line, 3);
+    assert_eq!(column_node(&nodes, "widgets.label").line, 4);
+}
+
+#[test]
+fn diesel_and_sql_migration_columns_align_end_to_end() {
+    let sql = r#"
+CREATE TABLE invoices (
+  id SERIAL PRIMARY KEY,
+  customer_email VARCHAR(255) NOT NULL,
+  total_cents BIGINT NOT NULL,
+  memo TEXT
+);
+"#;
+    let diesel = r#"
+table! {
+    invoices (id) {
+        id -> Int4,
+        customer_email -> Varchar,
+        total_cents -> Int8,
+        memo -> Nullable<Text>,
+    }
+}
+"#;
+    let mut nodes = extract_file("db/migrations/001.sql", sql);
+    nodes.extend(extract_file("src/schema.rs", diesel));
+    for col in [
+        "invoices.id",
+        "invoices.customer_email",
+        "invoices.total_cents",
+        "invoices.memo",
+    ] {
+        let count = column_names(&nodes).iter().filter(|n| **n == col).count();
+        assert_eq!(count, 2, "expected SQL and Diesel to both define `{col}`");
+    }
+    let rust_memo = nodes
+        .iter()
+        .find(|n| n.kind == NodeKind::Column && n.name == "invoices.memo" && n.lang == "rust")
+        .expect("diesel memo");
+    assert_eq!(rust_memo.detail, "string | null");
+}
+
+#[test]
+fn diesel_table_macro_seam_ignore_suppresses_table_and_column() {
+    let src = r#"
+table! {
+    // seam-ignore
+    internal_audit (id) {
+        id -> Int4,
+        secret -> Text,
+    }
+}
+
+table! {
+    users (id) {
+        id -> Int4,
+        password_hash -> Text, // seam-ignore
+        // seam-ignore
+        reset_token -> Nullable<Text>,
+        email -> Varchar,
+    }
+}
+"#;
+    let nodes = extract_file("src/schema.rs", src);
+    assert_absent(&nodes, "internal_audit.id");
+    assert_absent(&nodes, "internal_audit.secret");
+    assert_eq!(column_node(&nodes, "users.id").detail, "number");
+    assert_eq!(column_node(&nodes, "users.email").detail, "string");
+    assert_absent(&nodes, "users.password_hash");
+    assert_absent(&nodes, "users.reset_token");
+}
+
+#[test]
+fn sea_orm_entity_model_columns_and_nullability() {
+    let src = r#"
+use sea_orm::entity::prelude::*;
+
+#[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+#[sea_orm(table_name = "orders")]
+pub struct Model {
+    #[sea_orm(primary_key)]
+    pub id: i32,
+    pub customer_email: String,
+    pub total_cents: i64,
+    pub paid: bool,
+    pub created_at: DateTimeWithTimeZone,
+    pub external_id: Uuid,
+    pub note: Option<String>,
+    pub discount: Option<f64>,
+    pub metadata: Json,
+    pub tags: Vec<String>,
+}
+"#;
+    let nodes = extract_file("backend/src/entity/order.rs", src);
+    assert_eq!(column_node(&nodes, "orders.id").detail, "number");
+    assert_eq!(
+        column_node(&nodes, "orders.customer_email").detail,
+        "string"
+    );
+    assert_eq!(column_node(&nodes, "orders.total_cents").detail, "number");
+    assert_eq!(column_node(&nodes, "orders.paid").detail, "boolean");
+    assert_eq!(column_node(&nodes, "orders.created_at").detail, "string");
+    assert_eq!(column_node(&nodes, "orders.external_id").detail, "string");
+    assert_eq!(column_node(&nodes, "orders.note").detail, "string | null");
+    assert_eq!(
+        column_node(&nodes, "orders.discount").detail,
+        "number | null"
+    );
+    assert_eq!(column_node(&nodes, "orders.metadata").detail, "object");
+    assert_eq!(column_node(&nodes, "orders.tags").detail, "unknown[]");
+}
+
+#[test]
+fn sea_orm_column_name_and_table_name_overrides() {
+    let src = r#"
+#[derive(DeriveEntityModel)]
+#[sea_orm(table_name = "order_items")]
+pub struct Model {
+    #[sea_orm(primary_key)]
+    pub id: i64,
+    #[sea_orm(column_name = "order_id")]
+    pub order: i64,
+    #[sea_orm(column_name = "sku_code")]
+    pub sku: String,
+    pub quantity: i32,
+}
+"#;
+    let nodes = extract_file("backend/src/entity/order_item.rs", src);
+    assert_eq!(column_node(&nodes, "order_items.order_id").detail, "number");
+    assert_eq!(column_node(&nodes, "order_items.sku_code").detail, "string");
+    assert_eq!(column_node(&nodes, "order_items.quantity").detail, "number");
+    assert_absent(&nodes, "order_items.order");
+    assert_absent(&nodes, "order_items.sku");
+}
+
+#[test]
+fn sea_orm_nullable_attribute_overrides_option_inference() {
+    let src = r#"
+#[derive(DeriveEntityModel)]
+#[sea_orm(table_name = "profiles")]
+pub struct Model {
+    pub id: i32,
+    #[sea_orm(nullable)]
+    pub bio: String,
+    #[sea_orm(nullable = false)]
+    pub nickname: Option<String>,
+    #[sea_orm(nullable = true)]
+    pub website: Option<String>,
+    pub avatar: Option<String>,
+}
+"#;
+    let nodes = extract_file("entity/profile.rs", src);
+    assert_eq!(column_node(&nodes, "profiles.bio").detail, "string | null");
+    assert_eq!(column_node(&nodes, "profiles.nickname").detail, "string");
+    assert_eq!(
+        column_node(&nodes, "profiles.website").detail,
+        "string | null"
+    );
+    assert_eq!(
+        column_node(&nodes, "profiles.avatar").detail,
+        "string | null"
+    );
+}
+
+#[test]
+fn sea_orm_column_type_attr_and_collection_types() {
+    let src = r#"
+#[derive(DeriveEntityModel)]
+#[sea_orm(table_name = "events")]
+pub struct Model {
+    pub id: i64,
+    #[sea_orm(column_type = "Json")]
+    pub payload: CustomType,
+    #[sea_orm(column_type = "Text")]
+    pub description: String,
+    pub tags: HashSet<String>,
+    pub attrs: HashMap<String, String>,
+    pub decimal: Decimal,
+    pub active: bool,
+}
+"#;
+    let nodes = extract_file("entity/event.rs", src);
+    assert_eq!(column_node(&nodes, "events.payload").detail, "object");
+    assert_eq!(column_node(&nodes, "events.description").detail, "string");
+    assert_eq!(column_node(&nodes, "events.tags").detail, "unknown[]");
+    assert_eq!(column_node(&nodes, "events.attrs").detail, "object");
+    assert_eq!(column_node(&nodes, "events.decimal").detail, "number");
+    assert_eq!(column_node(&nodes, "events.active").detail, "boolean");
+}
+
+#[test]
+fn sea_orm_default_table_name_uses_struct_snake_case() {
+    let src = r#"
+#[derive(DeriveEntityModel)]
+pub struct UserProfile {
+    pub id: i64,
+    pub display_name: String,
+}
+"#;
+    let nodes = extract_file("entity/user_profile.rs", src);
+    assert_eq!(column_node(&nodes, "user_profile.id").detail, "number");
+    assert_eq!(
+        column_node(&nodes, "user_profile.display_name").detail,
+        "string"
+    );
+}
+
+#[test]
+fn sea_orm_seam_ignore_and_ignore_attribute() {
+    let src = r#"
+#[derive(DeriveEntityModel)]
+#[sea_orm(table_name = "secrets")]
+pub struct Model {
+    pub id: i64,
+    pub password_hash: String, // seam-ignore
+    #[sea_orm(ignore)]
+    pub computed: String,
+    // seam-ignore
+    #[sea_orm(column_name = "legacy_token")]
+    pub token: Option<String>,
+    pub email: String,
+}
+
+// seam-ignore
+#[derive(DeriveEntityModel)]
+#[sea_orm(table_name = "internal")]
+pub struct Internal {
+    pub id: i64,
+}
+"#;
+    let nodes = extract_file("entity/secret.rs", src);
+    assert_eq!(column_node(&nodes, "secrets.id").detail, "number");
+    assert_eq!(column_node(&nodes, "secrets.email").detail, "string");
+    assert_absent(&nodes, "secrets.password_hash");
+    assert_absent(&nodes, "secrets.computed");
+    assert_absent(&nodes, "secrets.legacy_token");
+    assert_absent(&nodes, "secrets.token");
+    assert_absent(&nodes, "internal.id");
+}
+
+#[test]
+fn sea_orm_multiple_entities_and_qualified_derive() {
+    let src = r#"
+#[derive(Clone, Debug, sea_orm::DeriveEntityModel)]
+#[sea_orm(table_name = "users")]
+pub struct User {
+    pub id: i64,
+    pub email: String,
+}
+
+#[derive(Debug, DeriveEntityModel)]
+#[sea_orm(table_name = "sessions")]
+pub struct Session {
+    pub id: String,
+    pub user_id: i64,
+    pub expires_at: Option<DateTime>,
+}
+"#;
+    let nodes = extract_file("entity/all.rs", src);
+    assert_eq!(column_node(&nodes, "users.id").detail, "number");
+    assert_eq!(column_node(&nodes, "users.email").detail, "string");
+    assert_eq!(column_node(&nodes, "sessions.id").detail, "string");
+    assert_eq!(column_node(&nodes, "sessions.user_id").detail, "number");
+    assert_eq!(
+        column_node(&nodes, "sessions.expires_at").detail,
+        "string | null"
+    );
+}
+
+#[test]
+fn sea_orm_attributes_spanning_lines_and_seam_ignore_on_field_line() {
+    let src = r#"
+#[derive(DeriveEntityModel)]
+#[sea_orm(
+    table_name = "line_items",
+    comment = "order line items"
+)]
+pub struct Model {
+    #[sea_orm(
+        primary_key,
+        auto_increment = false
+    )]
+    pub id: i64,
+    #[sea_orm(column_name = "order_id")]
+    pub order_id: i64,
+    pub label: String,
+}
+"#;
+    let nodes = extract_file("entity/line_item.rs", src);
+    assert_eq!(column_node(&nodes, "line_items.order_id").detail, "number");
+    assert_eq!(column_node(&nodes, "line_items.label").detail, "string");
+    assert_eq!(column_node(&nodes, "line_items.id").detail, "number");
+}
+
+#[test]
+fn serde_rename_all_camel_and_pascal_styles() {
+    let camel = r#"
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct User {
+    pub id: u64,
+    pub first_name: String,
+    pub created_at: String,
+}
+"#;
+    let nodes = extract_file("src/user.rs", camel);
+    assert_eq!(rust_field(&nodes, "User.id").detail, "u64");
+    assert_eq!(rust_field(&nodes, "User.firstName").detail, "String");
+    assert_eq!(rust_field(&nodes, "User.createdAt").detail, "String");
+    assert_absent(&nodes, "User.first_name");
+
+    let pascal = r#"
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Profile {
+    pub user_name: String,
+    pub is_active: bool,
+}
+"#;
+    let nodes = extract_file("src/profile.rs", pascal);
+    assert_eq!(rust_field(&nodes, "Profile.UserName").detail, "String");
+    assert_eq!(rust_field(&nodes, "Profile.IsActive").detail, "bool");
+}
+
+#[test]
+fn serde_rename_all_snake_kebab_and_screaming_styles() {
+    let snake = r#"
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct Order {
+    pub orderId: String,
+    pub totalCents: i64,
+}
+"#;
+    let nodes = extract_file("src/order.rs", snake);
+    assert_eq!(rust_field(&nodes, "Order.order_id").detail, "String");
+    assert_eq!(rust_field(&nodes, "Order.total_cents").detail, "i64");
+
+    let kebab = r#"
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Event {
+    pub event_type: String,
+    pub created_at: String,
+}
+"#;
+    let nodes = extract_file("src/event.rs", kebab);
+    assert_eq!(rust_field(&nodes, "Event.event-type").detail, "String");
+    assert_eq!(rust_field(&nodes, "Event.created-at").detail, "String");
+
+    let screaming = r#"
+#[derive(Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub struct Flag {
+    pub feature_name: String,
+    pub is_enabled: bool,
+}
+"#;
+    let nodes = extract_file("src/flag.rs", screaming);
+    assert_eq!(rust_field(&nodes, "Flag.FEATURE_NAME").detail, "String");
+    assert_eq!(rust_field(&nodes, "Flag.IS_ENABLED").detail, "bool");
+
+    let screaming_kebab = r#"
+#[derive(Serialize)]
+#[serde(rename_all = "SCREAMING-KEBAB-CASE")]
+pub struct Metric {
+    pub metric_name: String,
+}
+"#;
+    let nodes = extract_file("src/metric.rs", screaming_kebab);
+    assert_eq!(rust_field(&nodes, "Metric.METRIC-NAME").detail, "String");
+}
+
+#[test]
+fn serde_rename_all_lowercase_and_uppercase_styles() {
+    let lower = r#"
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+pub struct Tag {
+    pub tag_name: String,
+    pub display_order: u32,
+}
+"#;
+    let nodes = extract_file("src/tag.rs", lower);
+    assert_eq!(rust_field(&nodes, "Tag.tagname").detail, "String");
+    assert_eq!(rust_field(&nodes, "Tag.displayorder").detail, "u32");
+
+    let upper = r#"
+#[derive(Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub struct Code {
+    pub code_value: String,
+}
+"#;
+    let nodes = extract_file("src/code.rs", upper);
+    assert_eq!(rust_field(&nodes, "Code.CODEVALUE").detail, "String");
+}
+
+#[test]
+fn serde_field_rename_overrides_container_rename_all() {
+    let src = r#"
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct User {
+    pub id: u64,
+    #[serde(rename = "email_address")]
+    pub email: String,
+    #[serde(rename(serialize = "phoneNumber", deserialize = "phone_number"))]
+    pub phone: String,
+}
+"#;
+    let nodes = extract_file("src/user.rs", src);
+    assert_eq!(rust_field(&nodes, "User.id").detail, "u64");
+    assert_eq!(rust_field(&nodes, "User.email_address").detail, "String");
+    assert_eq!(rust_field(&nodes, "User.phoneNumber").detail, "String");
+    assert_absent(&nodes, "User.email");
+    assert_absent(&nodes, "User.phone");
+}
+
+#[test]
+fn serde_rename_all_directional_attributes() {
+    let src = r#"
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all(serialize = "camelCase", deserialize = "snake_case"))]
+pub struct Payload {
+    pub first_name: String,
+}
+"#;
+    let nodes = extract_file("src/payload.rs", src);
+    assert_eq!(rust_field(&nodes, "Payload.firstName").detail, "String");
+}
+
+#[test]
+fn serde_skip_and_skip_serializing_suppress_fields() {
+    let src = r#"
+#[derive(Serialize)]
+pub struct Account {
+    pub id: u64,
+    #[serde(skip)]
+    pub internal_note: String,
+    #[serde(skip_serializing)]
+    pub password_hash: String,
+    #[serde(skip_deserializing)]
+    pub legacy_flag: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
+    pub email: String,
+}
+"#;
+    let nodes = extract_file("src/account.rs", src);
+    assert_eq!(rust_field(&nodes, "Account.id").detail, "u64");
+    assert_eq!(rust_field(&nodes, "Account.email").detail, "String");
+    assert_eq!(
+        rust_field(&nodes, "Account.nickname").detail,
+        "Option<String>"
+    );
+    assert_absent(&nodes, "Account.internal_note");
+    assert_absent(&nodes, "Account.password_hash");
+    assert_absent(&nodes, "Account.legacy_flag");
+}
+
+#[test]
+fn serde_skip_and_rename_combined_in_one_attribute() {
+    let src = r#"
+#[derive(Serialize)]
+pub struct Token {
+    pub id: String,
+    #[serde(rename = "refreshToken", skip_serializing)]
+    pub refresh: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+}
+"#;
+    let nodes = extract_file("src/token.rs", src);
+    assert_eq!(rust_field(&nodes, "Token.id").detail, "String");
+    assert_eq!(rust_field(&nodes, "Token.scopes").detail, "Vec<String>");
+    assert_absent(&nodes, "Token.refreshToken");
+    assert_absent(&nodes, "Token.refresh");
+}
+
+#[test]
+fn serde_flatten_promotes_local_struct_fields() {
+    let src = r#"
+#[derive(Serialize)]
+pub struct Pagination {
+    #[serde(rename = "currentPage")]
+    pub page: u32,
+    pub per_page: u32,
+}
+
+#[derive(Serialize)]
+pub struct PaginatedUsers {
+    pub items: Vec<String>,
+    #[serde(flatten)]
+    pub pagination: Pagination,
+}
+"#;
+    let nodes = extract_file("src/pagination.rs", src);
+    assert_eq!(
+        rust_field(&nodes, "PaginatedUsers.items").detail,
+        "Vec<String>"
+    );
+    assert_eq!(
+        rust_field(&nodes, "PaginatedUsers.currentPage").detail,
+        "u32"
+    );
+    assert_eq!(rust_field(&nodes, "PaginatedUsers.per_page").detail, "u32");
+    assert_absent(&nodes, "PaginatedUsers.pagination");
+}
+
+#[test]
+fn serde_flatten_respects_inner_rename_all_and_nested_flatten() {
+    let src = r#"
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Audit {
+    pub created_at: String,
+    pub updated_by: String,
+}
+
+#[derive(Serialize)]
+pub struct Meta {
+    #[serde(flatten)]
+    pub audit: Audit,
+    pub trace_id: String,
+}
+
+#[derive(Serialize)]
+pub struct Order {
+    pub id: u64,
+    #[serde(flatten)]
+    pub meta: Meta,
+}
+"#;
+    let nodes = extract_file("src/order.rs", src);
+    assert_eq!(rust_field(&nodes, "Order.id").detail, "u64");
+    assert_eq!(rust_field(&nodes, "Order.createdAt").detail, "String");
+    assert_eq!(rust_field(&nodes, "Order.updatedBy").detail, "String");
+    assert_eq!(rust_field(&nodes, "Order.trace_id").detail, "String");
+    assert_absent(&nodes, "Order.meta");
+    assert_absent(&nodes, "Order.created_at");
+}
+
+#[test]
+fn serde_flatten_direct_field_shadows_promoted_field() {
+    let src = r#"
+#[derive(Serialize)]
+pub struct Base {
+    pub id: u64,
+    pub email: String,
+}
+
+#[derive(Serialize)]
+pub struct User {
+    #[serde(flatten)]
+    pub base: Base,
+    pub id: String,
+}
+"#;
+    let nodes = extract_file("src/user.rs", src);
+    assert_eq!(rust_field(&nodes, "User.id").detail, "String");
+    assert_eq!(rust_field(&nodes, "User.email").detail, "String");
+    let ids: Vec<_> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::JsonField && n.name == "User.id")
+        .collect();
+    assert_eq!(ids.len(), 1);
+}
+
+#[test]
+fn serde_flatten_map_external_and_cyclic_types_are_safe() {
+    let src = r#"
+use std::collections::HashMap;
+
+#[derive(Serialize)]
+pub struct NodeA {
+    #[serde(flatten)]
+    pub b: NodeB,
+    pub a: String,
+}
+
+#[derive(Serialize)]
+pub struct NodeB {
+    #[serde(flatten)]
+    pub a: NodeA,
+    pub b: String,
+}
+
+#[derive(Serialize)]
+pub struct ExtraFields {
+    #[serde(flatten)]
+    pub extra: HashMap<String, String>,
+    #[serde(flatten)]
+    pub external: external::Pagination,
+    pub id: u64,
+}
+"#;
+    let nodes = extract_file("src/flat.rs", src);
+    assert!(rust_json_names(&nodes).contains(&"NodeA.a"));
+    assert!(rust_json_names(&nodes).contains(&"NodeA.b"));
+    assert!(rust_json_names(&nodes).contains(&"NodeB.b"));
+    assert!(rust_json_names(&nodes).contains(&"NodeB.a"));
+    assert_eq!(rust_field(&nodes, "ExtraFields.id").detail, "u64");
+    assert_absent(&nodes, "ExtraFields.extra");
+    assert_absent(&nodes, "ExtraFields.external");
+}
+
+#[test]
+fn serde_option_vec_and_validator_attributes() {
+    let src = r#"
+use serde::{Deserialize, Serialize};
+use validator::Validate;
+
+#[derive(Debug, Deserialize, Serialize, Validate)]
+pub struct CreateOrder {
+    #[validate(length(min = 1, max = 100))]
+    #[serde(rename = "customerName")]
+    pub customer_name: String,
+    #[validate(email)]
+    pub email: String,
+    #[validate(range(min = 1))]
+    pub quantity: u32,
+    pub tags: Option<Vec<String>>,
+    pub lines: Vec<OrderLine>,
+}
+"#;
+    let nodes = extract_file("src/order.rs", src);
+    assert_eq!(
+        rust_field(&nodes, "CreateOrder.customerName").detail,
+        "String"
+    );
+    assert_eq!(rust_field(&nodes, "CreateOrder.email").detail, "String");
+    assert_eq!(rust_field(&nodes, "CreateOrder.quantity").detail, "u32");
+    assert_eq!(
+        rust_field(&nodes, "CreateOrder.tags").detail,
+        "Option<Vec<String>>"
+    );
+    assert_eq!(
+        rust_field(&nodes, "CreateOrder.lines").detail,
+        "Vec<OrderLine>"
+    );
+    assert!(nodes.iter().all(|n| !n.name.contains("validate")));
+    use seam_core::ir::CanonicalType;
+    assert_eq!(
+        CanonicalType::from_rust(&rust_field(&nodes, "CreateOrder.tags").detail),
+        CanonicalType::Array
+    );
+}
+
+#[test]
+fn validator_only_struct_fields_are_extracted() {
+    let src = r#"
+use validator::Validate;
+
+#[derive(Validate)]
+pub struct UpdateProfile {
+    #[validate(length(min = 2))]
+    pub display_name: String,
+    #[validate(range(min = 0, max = 150))]
+    pub age: Option<u8>,
+}
+"#;
+    let nodes = extract_file("src/update.rs", src);
+    assert_eq!(
+        rust_field(&nodes, "UpdateProfile.display_name").detail,
+        "String"
+    );
+    assert_eq!(rust_field(&nodes, "UpdateProfile.age").detail, "Option<u8>");
+}
+
+#[test]
+fn serde_container_rename_changes_struct_prefix_and_marker() {
+    let src = r#"
+#[derive(Serialize)]
+#[serde(rename = "OrderDto")]
+pub struct Order {
+    pub id: u64,
+}
+"#;
+    let nodes = extract_file("src/order.rs", src);
+    assert!(nodes
+        .iter()
+        .any(|n| n.kind == NodeKind::JsonField && n.name == "OrderDto" && n.shape == "struct"));
+    assert_eq!(rust_field(&nodes, "OrderDto.id").detail, "u64");
+    assert_absent(&nodes, "Order.id");
+}
+
+#[test]
+fn serde_doc_comments_multiline_attributes_and_generics() {
+    let src = r#"
+/// Wire payload for <T>.
+#[derive(Debug, Clone, Serialize)]
+#[serde(
+    rename_all = "camelCase",
+    deny_unknown_fields
+)]
+pub struct Page<T> {
+    /// First item.
+    #[serde(rename = "pagination")]
+    #[validate(nested)]
+    pub meta: Option<Pagination>,
+    pub item_count: usize,
+    pub data: Vec<T>,
+}
+"#;
+    let nodes = extract_file("src/page.rs", src);
+    assert_eq!(
+        rust_field(&nodes, "Page.pagination").detail,
+        "Option<Pagination>"
+    );
+    assert_eq!(rust_field(&nodes, "Page.itemCount").detail, "usize");
+    assert_eq!(rust_field(&nodes, "Page.data").detail, "Vec<T>");
+}
+
+#[test]
+fn serde_seam_ignore_suppresses_structs_fields_and_flattened_fields() {
+    let src = r#"
+#[derive(Serialize)]
+pub struct Hidden {
+    pub id: u64,
+}
+
+// seam-ignore
+#[derive(Serialize)]
+pub struct InternalOnly {
+    pub secret: String,
+}
+
+#[derive(Serialize)]
+pub struct Visible {
+    pub id: u64,
+    pub password_hash: String, // seam-ignore
+    // seam-ignore
+    #[serde(rename = "token")]
+    pub access_token: String,
+    #[serde(flatten)]
+    pub hidden: Hidden,
+    pub email: String,
+}
+"#;
+    let nodes = extract_file("src/visible.rs", src);
+    assert_eq!(rust_field(&nodes, "Visible.id").detail, "u64");
+    assert_eq!(rust_field(&nodes, "Visible.email").detail, "String");
+    assert_eq!(rust_field(&nodes, "Hidden.id").detail, "u64");
+    assert_absent(&nodes, "InternalOnly.secret");
+    assert_absent(&nodes, "Visible.password_hash");
+    assert_absent(&nodes, "Visible.token");
+    assert_absent(&nodes, "Visible.secret");
+}
+
+#[test]
+fn serde_plain_rust_structs_without_serde_or_validate_are_skipped() {
+    let src = r#"
+pub struct InternalState {
+    pub count: u64,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Helper {
+    pub value: i32,
+}
+"#;
+    let nodes = extract_file("src/internal.rs", src);
+    assert!(nodes.iter().all(|n| n.kind != NodeKind::JsonField));
+}
+
+#[test]
+fn serde_struct_and_free_functions_keep_routes_env_sql_working() {
+    let src = r#"
+use serde::Serialize;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthResponse {
+    pub service_name: String,
+    pub uptime_seconds: u64,
+}
+
+#[get("/health")]
+async fn health() -> Json<HealthResponse> {}
+
+pub fn check() {
+    let key = std::env::var("HEALTH_TOKEN");
+    let _ = key;
+}
+"#;
+    let nodes = extract_file("src/health.rs", src);
+    assert_eq!(
+        rust_field(&nodes, "HealthResponse.serviceName").detail,
+        "String"
+    );
+    assert_eq!(
+        rust_field(&nodes, "HealthResponse.uptimeSeconds").detail,
+        "u64"
+    );
+    assert!(nodes
+        .iter()
+        .any(|n| n.kind == NodeKind::EnvRead && n.name == "HEALTH_TOKEN"));
+    assert!(nodes
+        .iter()
+        .any(|n| n.kind == NodeKind::Route && n.name == "GET /health"));
+}
