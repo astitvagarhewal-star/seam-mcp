@@ -270,10 +270,10 @@ model Item {
 "#;
     std::fs::write(dst.join("schema").join("schema.prisma"), prisma_content).unwrap();
 
-    // Generate .env file
+    // Generate .env file (placeholder values for testing - not real credentials)
     let env_content = r#"
-DATABASE_URL=postgresql://user:pass@localhost:5432/db
-API_KEY=test_key
+DATABASE_URL=postgresql://test-user:test-pass@localhost:5432/test-db
+API_KEY=test-api-key-12345
 "#;
     std::fs::write(dst.join(".env"), env_content).unwrap();
 }
