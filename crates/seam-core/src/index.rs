@@ -124,15 +124,18 @@ pub fn resolve_in_root(root: &Path, input: &str) -> Result<PathBuf> {
     let resolved = match std::fs::canonicalize(&joined) {
         Ok(p) => p,
         Err(_) => {
-            let mut norm = root.clone();
+            // Lexically normalize the full absolute candidate; starting from an
+            // empty path (not `root`) avoids duplicating root's own components.
+            let mut norm = PathBuf::new();
             for comp in joined.components() {
                 match comp {
+                    Component::Prefix(p) => norm.push(p.as_os_str()),
+                    Component::RootDir => norm.push(std::path::MAIN_SEPARATOR_STR),
                     Component::CurDir => {}
                     Component::ParentDir => {
                         norm.pop();
                     }
                     Component::Normal(c) => norm.push(c),
-                    _ => {}
                 }
             }
             if norm.starts_with(&root) {

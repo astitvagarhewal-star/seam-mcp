@@ -43,8 +43,9 @@ seam-mcp/
     │           ├── rust.rs  ts.rs  go.rs  python.rs
     └── seam-mcp/               # binary crate: stdio MCP server, hook, CLI — the only place I/O policy lives
         └── src/
-            ├── main.rs         # clap CLI (serve | hook-post-edit | verify) + rmcp #[tool_router]: nodes,
+            ├── main.rs         # clap CLI (serve | hook-post-edit | verify) + rmcp #[tool_router]:
             │                   #   verify_seams, trace_seam, find_dead_contracts, seam_map
+            │                   #   (internal `nodes` helper indexes and loads the contract graph)
             ├── hook.rs         # one-shot PostToolUse hook process
             ├── verify.rs       # `seam-mcp verify` one-shot CLI (--root/--paths/--severity/--json)
             └── lib.rs
@@ -67,8 +68,8 @@ That keeps the engine testable without spawning processes.
    canonicalized *before* reading, and anything resolving outside the root
    (symlink escape) is skipped cleanly.
 2. **Extraction → normalized Contract IR.** `extract::extract_file(rel, text)`
-   dispatches on `Lang` to a `ContractExtractor` (tree-sitter for Rust/TS/JS,
-   regex-based `LazyRe` for SQL/Prisma/.env/YAML, etc.). Every extractor emits
+   dispatches on `Lang` to a `ContractExtractor` (tree-sitter for Rust/TS/JS/
+   Python/Go, regex-based `LazyRe` for SQL/Prisma/.env/YAML, etc.). Every extractor emits
    `ContractNode`s — `Route`, `JsonField`, `Column`, `EnvKey` producers and
    `FetchCall`, `SqlRef`, `EnvRead` consumers — with `file:line`. `.env` files
    are parsed **key-only**: only the key names ever enter the IR. All node
@@ -85,18 +86,24 @@ That keeps the engine testable without spawning processes.
    never on raw source strings.
 4. **Serving.** Three front doors, all reading the same store:
    - `seam-mcp serve` — long-lived rmcp stdio MCP server exposing the tools
-     `nodes`, `verify_seams`, `trace_seam`, `find_dead_contracts`, `seam_map`.
-     All `Store`/diff work runs inside `spawn_blocking` behind a semaphore
-     sized by `available_parallelism()`; `SeamError` maps to MCP errors with
-     a `{"seam_error": kind}` payload, and `PathEscape` returns a generic
-     message (details go to stderr).
+     `verify_seams`, `trace_seam`, `find_dead_contracts`, `seam_map`
+     (`verify_seams` opens the store, runs `index_repo`, and diffs; the other
+     tools load the indexed graph via the internal `nodes` helper). All
+     `Store`/diff work runs inside `spawn_blocking` behind a semaphore sized by
+     `available_parallelism()`; `SeamError` maps to MCP errors with a
+     `{"seam_error": kind}` payload, and `PathEscape` returns a generic message
+     (details go to stderr). Path filters reject `..` segments using `/` or `\`.
    - `seam-mcp hook-post-edit` — one-shot PostToolUse hook (wired in
-     `hooks/hooks.json`): re-indexes only the edited files from the payload,
-     sandboxing every `file_path` to the workspace root; prints a <10-line
-     warning only when a cross-boundary contract broke, empty stdout + exit 0
-     otherwise. Synchronous by design — it fires once per tool call.
+     `hooks/hooks.json`): reads a stdin JSON payload capped at 1 MiB,
+     re-indexes only the edited files from the payload, sandboxing every
+     `file_path` to the workspace root (rejected paths are skipped, never
+     read); prints a <10-line warning only when an error touches an edited
+     file, otherwise empty stdout; diagnostics go to stderr. Synchronous by
+     design — it fires once per tool call.
    - `seam-mcp verify` — one-shot CLI (`--root/--paths/--severity/--json`) for
-     CI and scripts; rejects `..` in `--paths`.
+     CI and scripts; rejects `..` segments in `--paths` using either separator,
+     and `--paths` prefix filtering matches on path boundaries
+     (`src/api` does not match `src/apix`).
 
 ## Invariants
 
@@ -113,22 +120,27 @@ These are load-bearing. Breaking any of them breaks the product's promise:
   secret value.
 - **Workspace-root sandboxing.** Every path from any input (CLI args, MCP
   params, hook payload `file_path`s) goes through `resolve_in_root` /
-  `canonical_root`: canonicalize (falling back to lexical), then verify the
-  result stays under the canonical root, else `SeamError::PathEscape`. `..`
-  segments are rejected outright. Symlinks that resolve outside the root are
-  skipped, never read.
+  `canonical_root`: canonicalize (falling back to lexical normalization of the
+  full candidate path), then verify the result stays under the canonical root,
+  else `SeamError::PathEscape`. `..` filter segments are rejected outright
+  (both `/` and `\` separators). Symlinks (files or directories) that resolve
+  outside the root are skipped, never read.
 - **No panics in non-test code.** `SeamError` (thiserror) is the only error
   type in `seam-core`; no `unwrap`/`expect`/`panic!`. Regexes compile through
   `LazyRe`, where an invalid pattern logs a warning and never matches instead
   of panicking.
-- **Input hygiene.** Files over 1 MB are skipped; all extracted text passes
-  `sanitize_text` (strips control characters except `\n`/`\t`, enforces a byte
-  cap); MCP payloads are recursively length-bounded by `sanitize_payload`.
+- **Input hygiene.** Files over 1 MB are skipped; invalid UTF-8 is decoded
+  lossily rather than crashing; all extracted text passes `sanitize_text`
+  (strips control characters except `\n`/`\t`, enforces a byte cap, clamps to
+  UTF-8 char boundaries); MCP payloads are recursively length-bounded by
+  `sanitize_payload`; hook stdin is capped at 1 MiB.
 - **Performance budgets, gated in CI.** `crates/seam-mcp/tests/perf_gate.rs`
   asserts (release builds only; debug runs just print): warm `verify` < 30 ms,
   cold process start < 15 ms, `hook-post-edit` incl. process start < 15 ms,
-  peak RSS < 25 MB, stripped release binary < 20 MB. The CI `test` job runs it
-  with `cargo test -p seam-mcp --test perf_gate --release --locked`.
+  peak RSS < 25 MB, stripped release binary < 20 MB, and warm `verify` over the
+  fixture plus adversarial malformed-UTF-8/binary/deeply-nested files < 50 ms.
+  The CI `test` job runs it with
+  `cargo test -p seam-mcp --test perf_gate --release --locked`.
 - **Concurrency safety.** SQLite is opened with `busy_timeout=5000` *before*
   switching to WAL (with a race-tolerant retry), and all blocking store work in
   the MCP server is serialized through a semaphore + `spawn_blocking`, so

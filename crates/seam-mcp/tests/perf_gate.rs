@@ -184,6 +184,40 @@ fn perf_gate() {
             "binary {size} bytes >= 20MB (release profile not stripped?)"
         );
     }
+
+    // Adversarial noise: malformed UTF-8/binary files plus deeply nested
+    // directories must not make the indexer/diff path stall or crash.
+    let noisy = temp_fixture("noisy");
+    let mut deep = noisy.join("backend");
+    for i in 0..32 {
+        deep = deep.join(format!("d{i:02}"));
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(
+        deep.join("deep.ts"),
+        "const k = process.env.DEEP_KEY;\nfetch('/api/deep');\n",
+    )
+    .unwrap();
+    let mut malformed_ts = b"fetch('/api/bad');\nconst k = process.env.BAD_KEY;\n".to_vec();
+    malformed_ts.extend(std::iter::repeat_n(0xffu8, 128 * 1024));
+    std::fs::write(noisy.join("malformed.ts"), &malformed_ts).unwrap();
+    let mut binary_sql = vec![0x00u8, 0xff, 0xde, 0xad, 0xbe, 0xef];
+    binary_sql.extend(std::iter::repeat_n(b'?', 64 * 1024));
+    std::fs::write(noisy.join("malformed.sql"), &binary_sql).unwrap();
+
+    let noisy_cold = timed_verify(&noisy);
+    eprintln!("perf: adversarial noise cold index (info only) = {noisy_cold:?}");
+    let noisy_warm = min_of((0..3).map(|_| timed_verify(&noisy)));
+    eprintln!("perf: adversarial noise warm verify, min of 3 = {noisy_warm:?}");
+    if GATE {
+        assert!(
+            noisy_warm < Duration::from_millis(50),
+            "warm verify with malformed/deep files {noisy_warm:?} >= 50ms"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&noisy);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// Generate a mixed polyglot repo for regression testing

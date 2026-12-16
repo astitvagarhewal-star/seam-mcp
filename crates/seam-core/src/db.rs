@@ -246,10 +246,25 @@ impl Store {
         Ok(())
     }
 
-    /// Walk the whole repo and index every changed file. Returns number of files changed.
+    /// Walk the whole repo and index every changed file. Returns number changed.
     pub fn index_repo(&mut self) -> Result<usize> {
         let files = crate::index::walk_files(&self.root);
         let mut changed = 0;
+        // Collect current files for stale entry detection
+        let current_files: std::collections::HashSet<String> = files
+            .iter()
+            .filter_map(|f| {
+                let rel = f
+                    .strip_prefix(&self.root)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                if rel.is_empty() {
+                    None
+                } else {
+                    Some(rel)
+                }
+            })
+            .collect();
         for f in files {
             let rel = f
                 .strip_prefix(&self.root)
@@ -262,6 +277,8 @@ impl Store {
                 changed += 1;
             }
         }
+        // Purge stale entries for deleted/renamed files
+        self.purge_stale_entries(&current_files)?;
         Ok(changed)
     }
 
@@ -273,25 +290,6 @@ impl Store {
         let current = self.current_files()?;
         let purged = self.purge_stale_entries(&current)?;
         Ok((changed, purged))
-    }
-
-    pub fn all_nodes(&self) -> Result<Vec<ContractNode>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, kind, lang, file, line, name, shape, detail FROM nodes ORDER BY file, line",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(ContractNode {
-                id: r.get(0)?,
-                kind: NodeKind::parse(&r.get::<_, String>(1)?).unwrap_or(NodeKind::Route),
-                lang: r.get(2)?,
-                file: r.get(3)?,
-                line: r.get::<_, i64>(4)? as u32,
-                name: r.get(5)?,
-                shape: r.get(6)?,
-                detail: r.get(7)?,
-            })
-        })?;
-        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
     /// Returns the set of files currently indexed in the database.
@@ -306,31 +304,81 @@ impl Store {
         Ok(files)
     }
 
-    /// Purge nodes and file entries for files no longer present in the workspace.
-    /// Call this after `index_repo` to clean up deleted/renamed files.
+    /// Purge nodes and files entries for paths no longer in the repo.
+    /// This must be called after indexing to detect deleted/renamed files.
     pub fn purge_stale_entries(
         &mut self,
-        current: &std::collections::HashSet<String>,
+        current_files: &std::collections::HashSet<String>,
     ) -> Result<usize> {
-        let mut purged_files = 0;
-        let mut stmt = self.conn.prepare("SELECT path FROM files")?;
-        let stale_files: Vec<String> = stmt
+        let mut purged = 0;
+        // Get all tracked files from the database
+        let tracked: std::collections::HashSet<String> = self
+            .conn
+            .prepare("SELECT path FROM files")?
             .query_map([], |r| r.get::<_, String>(0))?
             .filter_map(|r| r.ok())
-            .filter(|path| !current.contains(path))
             .collect();
 
-        for stale in &stale_files {
-            // Delete all nodes for this file
-            self.conn
-                .execute("DELETE FROM nodes WHERE file = ?1", params![stale])?;
-            // Delete the file record
-            self.conn
-                .execute("DELETE FROM files WHERE path = ?1", params![stale])?;
-            purged_files += 1;
-            tracing::debug!(file = stale, "purged stale entry");
+        // Find stale files (tracked but not in current scan)
+        let stale: Vec<String> = tracked.difference(current_files).cloned().collect();
+
+        for path in stale {
+            // Defense in depth: verify the path stays within workspace root before removal.
+            // Canonicalize resolves .. and symlinks to prevent path traversal attacks.
+            let should_purge = match std::fs::canonicalize(self.root.join(&path)) {
+                Ok(abs_path) if abs_path.starts_with(&self.root) => true,
+                Ok(_) => {
+                    tracing::warn!(path = %path, "skipping purge: path resolves outside workspace root");
+                    false
+                }
+                Err(_) => {
+                    // File doesn't exist on disk (only in DB): check if path stays in root
+                    // Use simple join since we can't canonicalize a non-existent file
+                    let joined = self.root.join(&path);
+                    if !joined.starts_with(&self.root) {
+                        tracing::warn!(path = %path, "skipping purge: path would escape workspace root");
+                    }
+                    joined.starts_with(&self.root)
+                }
+            };
+
+            if should_purge {
+                tracing::debug!(file = %path, "purging stale index entry (deleted/renamed file)");
+                self.remove_file(&path)?;
+                purged += 1;
+            }
         }
 
-        Ok(purged_files)
+        Ok(purged)
+    }
+
+    pub fn all_nodes(&self) -> Result<Vec<ContractNode>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, kind, lang, file, line, name, shape, detail FROM nodes ORDER BY file, line",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let kind_raw: String = r.get(1)?;
+            let Some(kind) = NodeKind::parse(&kind_raw) else {
+                // skip unknown/corrupt kinds rather than misclassifying them as routes
+                return Ok(None);
+            };
+            Ok(Some(ContractNode {
+                id: r.get(0)?,
+                kind,
+                lang: r.get(2)?,
+                file: r.get(3)?,
+                line: r.get::<_, i64>(4)? as u32,
+                name: r.get(5)?,
+                shape: r.get(6)?,
+                detail: r.get(7)?,
+            }))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Some(node) = row? {
+                out.push(node);
+            }
+        }
+        Ok(out)
     }
 }

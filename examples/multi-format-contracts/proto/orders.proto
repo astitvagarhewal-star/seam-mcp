@@ -1,0 +1,44 @@
+syntax = "proto3";
+
+package shop.v1;
+
+import "google/protobuf/timestamp.proto";
+
+enum OrderStatus {
+  ORDER_STATUS_UNSPECIFIED = 0;
+  PENDING = 1;
+  PAID = 2;
+  SHIPPED = 3;
+}
+
+message Address {
+  string line1 = 1;
+  string city = 2;
+  string country_code = 3;
+}
+
+message OrderLine {
+  string sku = 1;
+  int32 quantity = 2;
+  int64 unit_price_cents = 3;
+}
+
+message Order {
+  string id = 1;
+  string customer_email = 2;
+  OrderStatus status = 3;
+  repeated OrderLine lines = 4;
+  map<string, string> metadata = 5;
+  google.protobuf.Timestamp created_at = 6;
+  Address shipping_address = 7;
+
+  oneof payment {
+    string card_token = 8;
+    string invoice_id = 9;
+  }
+
+  optional string coupon_code = 10;
+
+  // Internal fraud signal; never serialized to API clients.
+  string fraud_fingerprint = 11; // seam-ignore
+}

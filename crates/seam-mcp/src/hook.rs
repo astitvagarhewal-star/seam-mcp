@@ -27,8 +27,14 @@ pub fn run_hook_post_edit() -> anyhow::Result<()> {
         )
         .try_init();
     let mut buf = String::new();
-    // Invalid UTF-8 or other read errors must not break the agent loop
-    if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf) {
+    // Hook payloads are tiny JSON objects; cap stdin so a malformed stream
+    // cannot make the per-edit hook allocate unbounded memory.
+    const MAX_HOOK_PAYLOAD_BYTES: u64 = 1024 * 1024;
+    if let Err(e) = std::io::Read::read_to_string(
+        &mut std::io::Read::take(std::io::stdin(), MAX_HOOK_PAYLOAD_BYTES),
+        &mut buf,
+    ) {
+        // Invalid UTF-8 or other read errors must not break the agent loop
         tracing::warn!(error = %e, "hook stdin read failed");
         return Ok(());
     }

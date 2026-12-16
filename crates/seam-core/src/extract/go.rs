@@ -3,15 +3,12 @@
 //! producers), `os.Getenv` reads (consumers), inline SQL strings (consumers).
 
 use crate::extract::sql;
-use crate::extract::util::{line_of, run_query, text_of};
+use crate::extract::util::{run_query, text_of, IgnoreLines};
 use crate::extract::ContractExtractor;
 use crate::index::Lang;
 use crate::ir::{normalize_route_path, ContractNode, NodeKind};
-use crate::lazy_re::{group, group_start, LazyRe};
-
-static RE_STRUCT: LazyRe = LazyRe::new(r#"(?s)type\s+([A-Za-z_]\w*)\s+struct\s*\{([^}]*)\}"#);
-static RE_STRUCT_FIELD: LazyRe =
-    LazyRe::new(r#"(?m)^\s*[A-Za-z_]\w*\s+[\w\[\]\*., ]+?`json:"([^",]+)"#);
+use std::collections::{HashMap, HashSet};
+use tree_sitter::Node;
 
 const UPPER_METHODS: [&str; 7] = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"];
 
@@ -52,7 +49,7 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
             .child_by_field_name("field")
             .map(|n| text_of(n, bytes))
             .unwrap_or_default();
-        let method = if UPPER_METHODS.contains(&field.as_str()) {
+        let mut method = if UPPER_METHODS.contains(&field.as_str()) {
             field.clone()
         } else if (field == "HandleFunc" || field == "Handle") && obj == "http" {
             "GET".to_string()
@@ -64,13 +61,21 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
         };
         let mut ac = args.walk();
         let mut children = args.children(&mut ac);
-        let Some(path) = children
+        let Some(mut path) = children
             .find(|c| c.kind() == "interpreted_string_literal")
             .and_then(|c| c.utf8_text(bytes).ok())
             .map(|s| s.trim_matches('"').to_string())
         else {
             return;
         };
+        // Go 1.22 net/http patterns: "GET /api/orders/{id}"
+        if let Some((m, p)) = path.split_once(' ') {
+            let upper = m.to_uppercase();
+            if UPPER_METHODS.contains(&upper.as_str()) {
+                method = upper;
+                path = p.trim().to_string();
+            }
+        }
         let segs = normalize_route_path(&path);
         out.push(ContractNode::new(
             NodeKind::Route,
@@ -99,7 +104,7 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
             .child_by_field_name("field")
             .map(|n| text_of(n, bytes))
             .unwrap_or_default();
-        if obj != "os" || field != "Getenv" {
+        if obj != "os" || (field != "Getenv" && field != "LookupEnv") {
             return;
         }
         let Some(args) = call.child_by_field_name("arguments") else {
@@ -149,35 +154,542 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
         },
     );
 
-    // structs with json tags: type Order struct { ID int `json:"id"` }
-    for cap in RE_STRUCT.captures_iter(text) {
-        let sname = group(&cap, 1);
-        let body = group(&cap, 2);
-        let base = group_start(&cap, 0);
-        let line = line_of(text, base);
-        let mut any = false;
-        for f in RE_STRUCT_FIELD.captures_iter(body) {
-            any = true;
+    // Structs and their tags (json > db > gorm:"column:..." > Go field name),
+    // with local embedded-struct promotion and SQL/ORM type normalization.
+    let ignores = IgnoreLines::parse(text);
+    extract_structs(&language, root, file, bytes, &ignores, out);
+}
+
+// ---------------------------------------------------------------------------
+// Go structs: tags, embedded structs, and sqlc/GORM/Ent type normalization
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct GoFieldDef {
+    names: Vec<String>,
+    ty: String,
+    tag: Option<String>,
+    line: u32,
+    ignored: bool,
+    embedded: bool,
+    embed_name: Option<String>,
+}
+
+struct GoStructDef {
+    name: String,
+    line: u32,
+    ignored: bool,
+    fields: Vec<GoFieldDef>,
+}
+
+fn extract_structs(
+    language: &tree_sitter::Language,
+    root: Node,
+    file: &str,
+    bytes: &[u8],
+    ignores: &IgnoreLines,
+    out: &mut Vec<ContractNode>,
+) {
+    let mut defs: Vec<GoStructDef> = Vec::new();
+    run_query(language, root, bytes, "(type_spec) @t", |spec| {
+        let Some(name) = spec.child_by_field_name("name").map(|n| text_of(n, bytes)) else {
+            return;
+        };
+        let Some(ty_node) = spec.child_by_field_name("type") else {
+            return;
+        };
+        if ty_node.kind() != "struct_type" {
+            return;
+        }
+        let line = spec.start_position().row as u32 + 1;
+        let end_line = spec.end_position().row as u32 + 1;
+        let ignored = ignores.is_ignored(line) || ignores.is_ignored(end_line);
+        let fields = collect_struct_fields(ty_node, bytes, ignores);
+        defs.push(GoStructDef {
+            name,
+            line,
+            ignored,
+            fields,
+        });
+    });
+
+    let by_name: HashMap<String, usize> = defs
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (d.name.clone(), i))
+        .collect();
+
+    for (idx, def) in defs.iter().enumerate() {
+        if def.ignored {
+            continue;
+        }
+        let mut flattened: Vec<(String, String, u32)> = Vec::new();
+        let mut visited: HashSet<usize> = HashSet::new();
+        expand_struct_fields(idx, &defs, &by_name, &mut visited, &mut flattened, 0);
+        if flattened.is_empty() {
+            continue;
+        }
+        for (wire, detail, line) in &flattened {
             out.push(ContractNode::new(
                 NodeKind::JsonField,
                 "go",
                 file,
-                line_of(text, group_start(&cap, 2) + group_start(&f, 0)),
-                format!("{sname}.{}", group(&f, 1)),
-                sname.to_string(),
-                String::new(),
+                *line,
+                format!("{}.{}", def.name, wire),
+                def.name.clone(),
+                detail.clone(),
             ));
         }
-        if any {
-            out.push(ContractNode::new(
-                NodeKind::JsonField,
-                "go",
-                file,
-                line,
-                sname.to_string(),
-                "struct".to_string(),
-                String::new(),
-            ));
+        out.push(ContractNode::new(
+            NodeKind::JsonField,
+            "go",
+            file,
+            def.line,
+            def.name.clone(),
+            "struct".to_string(),
+            String::new(),
+        ));
+    }
+}
+
+fn collect_struct_fields(
+    struct_node: Node,
+    bytes: &[u8],
+    ignores: &IgnoreLines,
+) -> Vec<GoFieldDef> {
+    let list = if let Some(body) = struct_node.child_by_field_name("body") {
+        Some(body)
+    } else {
+        let mut c = struct_node.walk();
+        let found = struct_node
+            .children(&mut c)
+            .find(|n| n.kind() == "field_declaration_list");
+        found
+    };
+    let Some(list) = list else {
+        return Vec::new();
+    };
+    let mut fields = Vec::new();
+    let mut cursor = list.walk();
+    for child in list.children(&mut cursor) {
+        if child.kind() != "field_declaration" {
+            continue;
         }
+        let line = child.start_position().row as u32 + 1;
+        let end_line = child.end_position().row as u32 + 1;
+        let ignored = ignores.is_ignored(line) || ignores.is_ignored(end_line);
+        let tag = child.child_by_field_name("tag").map(|n| text_of(n, bytes));
+        let mut names = Vec::new();
+        let mut cc = child.walk();
+        for (i, c) in child.children(&mut cc).enumerate() {
+            if child.field_name_for_child(i as u32) == Some("name")
+                && c.kind() == "field_identifier"
+            {
+                names.push(text_of(c, bytes));
+            }
+        }
+        let type_node = child.child_by_field_name("type");
+        let raw_field_text = text_of(child, bytes);
+        let embedded = names.is_empty();
+        let embed_pointer = raw_field_text.trim_start().starts_with('*');
+        let ty = type_node
+            .map(|n| normalize_go_type_node(n, bytes))
+            .unwrap_or_else(|| "unknown".to_string());
+        let embed_name = if embedded {
+            type_node
+                .map(|n| text_of(n, bytes))
+                .map(|t: String| embedded_type_name(&t))
+                .filter(|n| !n.is_empty())
+        } else {
+            None
+        };
+        let ty = if embedded && embed_pointer && !ty.starts_with('*') {
+            format!("*{ty}")
+        } else {
+            ty
+        };
+        fields.push(GoFieldDef {
+            names,
+            ty,
+            tag,
+            line,
+            ignored,
+            embedded,
+            embed_name,
+        });
+    }
+    fields
+}
+
+fn embedded_type_name(raw: &str) -> String {
+    let t = raw.trim().trim_start_matches('*').trim();
+    let t = t.split('[').next().unwrap_or(t).trim();
+    t.rsplit('.').next().unwrap_or(t).trim().to_string()
+}
+
+fn expand_struct_fields(
+    idx: usize,
+    defs: &[GoStructDef],
+    by_name: &HashMap<String, usize>,
+    visited: &mut HashSet<usize>,
+    out: &mut Vec<(String, String, u32)>,
+    depth: usize,
+) {
+    if depth > 8 || !visited.insert(idx) {
+        return;
+    }
+    let def = &defs[idx];
+    if def.ignored {
+        visited.remove(&idx);
+        return;
+    }
+    let mut seen: HashSet<String> = out.iter().map(|(name, _, _)| name.clone()).collect();
+    // Direct fields take precedence over promoted embedded fields.
+    for field in &def.fields {
+        if field.ignored || field.embedded {
+            continue;
+        }
+        for go_name in &field.names {
+            let Some(wire) = resolve_wire_name(go_name, field.tag.as_deref()) else {
+                continue;
+            };
+            if seen.insert(wire.clone()) {
+                out.push((wire, field.ty.clone(), field.line));
+            }
+        }
+    }
+    for field in &def.fields {
+        if field.ignored || !field.embedded {
+            continue;
+        }
+        if let Some(tag) = field.tag.as_deref() {
+            if let Some(wire) = resolve_wire_name("", Some(tag)) {
+                if seen.insert(wire.clone()) {
+                    out.push((wire, "object".to_string(), field.line));
+                }
+                continue;
+            }
+            if json_tag_skips(tag) {
+                continue;
+            }
+        }
+        let Some(embed_name) = field.embed_name.as_deref() else {
+            continue;
+        };
+        if let Some(&target) = by_name.get(embed_name) {
+            let mut promoted = Vec::new();
+            expand_struct_fields(target, defs, by_name, visited, &mut promoted, depth + 1);
+            for (wire, detail, line) in promoted {
+                if seen.insert(wire.clone()) {
+                    out.push((wire, detail, line));
+                }
+            }
+        }
+    }
+    visited.remove(&idx);
+}
+
+/// Parse one struct tag into `(key, value)` pairs. Malformed tags are skipped.
+fn parse_struct_tag(raw: &str) -> Vec<(String, String)> {
+    let mut s = raw.trim();
+    if s.len() >= 2 && s.starts_with('`') && s.ends_with('`') {
+        s = &s[1..s.len() - 1];
+    } else if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        s = &s[1..s.len() - 1];
+        let unescaped = s.replace("\\\"", "\"");
+        return parse_struct_tag(&unescaped);
+    } else {
+        return Vec::new();
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key_start = i;
+        while i < bytes.len() && bytes[i] != b':' && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let key = &s[key_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b':') {
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'"') {
+            continue;
+        }
+        i += 1;
+        let mut value = String::new();
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\\' && i + 1 < bytes.len() {
+                value.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                i += 1;
+                break;
+            }
+            value.push(b as char);
+            i += 1;
+        }
+        if !key.is_empty() {
+            out.push((key.to_string(), value));
+        }
+    }
+    out
+}
+
+fn tag_value(tag: &str, key: &str) -> Option<String> {
+    parse_struct_tag(tag)
+        .into_iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v)
+}
+
+fn json_tag_name(tag: &str) -> Option<Option<String>> {
+    let value = tag_value(tag, "json")?;
+    let name = value.split(',').next().unwrap_or("").trim();
+    if name == "-" {
+        return Some(None);
+    }
+    if name.is_empty() {
+        return Some(Some(String::new()));
+    }
+    Some(Some(name.to_string()))
+}
+
+fn json_tag_skips(tag: &str) -> bool {
+    matches!(json_tag_name(tag), Some(None))
+}
+
+fn resolve_wire_name(go_name: &str, tag: Option<&str>) -> Option<String> {
+    if let Some(tag) = tag {
+        if let Some(parsed) = json_tag_name(tag) {
+            match parsed {
+                None => return None,
+                Some(name) if !name.is_empty() => return Some(name),
+                _ => {}
+            }
+        }
+        if let Some(db) = tag_value(tag, "db") {
+            let name = db.split(',').next().unwrap_or("").trim();
+            if !name.is_empty() && name != "-" {
+                return Some(name.to_string());
+            }
+        }
+        if let Some(gorm) = tag_value(tag, "gorm") {
+            for option in gorm.split(';') {
+                let option = option.trim();
+                if let Some(name) = option.strip_prefix("column:") {
+                    let name = name.split(',').next().unwrap_or("").trim();
+                    if !name.is_empty() && name != "-" {
+                        return Some(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if go_name.is_empty() {
+        None
+    } else {
+        Some(go_name.to_string())
+    }
+}
+
+fn strip_outer_ptr(t: &str) -> (bool, &str) {
+    let mut s = t.trim();
+    let mut ptr = false;
+    while let Some(rest) = s.strip_prefix('*') {
+        ptr = true;
+        s = rest.trim_start();
+    }
+    (ptr, s)
+}
+
+fn with_pointer(inner: String, pointer: bool) -> String {
+    if pointer && !inner.starts_with('*') {
+        format!("*{inner}")
+    } else {
+        inner
+    }
+}
+
+fn normalize_go_type_node(node: Node, bytes: &[u8]) -> String {
+    let raw = text_of(node, bytes);
+    match node.kind() {
+        "pointer_type" => {
+            let inner_node = node
+                .named_child(0)
+                .or_else(|| node.child_by_field_name("type"));
+            match inner_node {
+                Some(child) => with_pointer(normalize_go_type_node(child, bytes), true),
+                None => {
+                    let (ptr, rest) = strip_outer_ptr(&raw);
+                    with_pointer(normalize_go_type_text(rest), ptr)
+                }
+            }
+        }
+        "slice_type" | "array_type" => {
+            let elem = node
+                .child_by_field_name("element")
+                .or_else(|| node.named_child(0));
+            match elem {
+                Some(child) => {
+                    let inner = normalize_go_type_node(child, bytes);
+                    if matches!(inner.as_str(), "byte" | "uint8") {
+                        "[]byte".to_string()
+                    } else {
+                        format!("[]{inner}")
+                    }
+                }
+                None => normalize_go_type_text(&raw),
+            }
+        }
+        "map_type" | "struct_type" => "object".to_string(),
+        "qualified_type" | "type_identifier" | "generic_type" => normalize_go_type_text(&raw),
+        "interface_type" => "any".to_string(),
+        "function_type" | "channel_type" => raw.trim().to_string(),
+        _ => normalize_go_type_text(&raw),
+    }
+}
+
+fn normalize_go_type_text(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return "unknown".to_string();
+    }
+    let (ptr, rest) = strip_outer_ptr(raw);
+    if ptr {
+        return with_pointer(normalize_go_type_text(rest), true);
+    }
+    if rest == "[]byte" || rest == "[]uint8" {
+        return "[]byte".to_string();
+    }
+    if let Some(inner) = rest.strip_prefix("[]") {
+        let inner = normalize_go_type_text(inner);
+        return if matches!(inner.as_str(), "byte" | "uint8") {
+            "[]byte".to_string()
+        } else {
+            format!("[]{inner}")
+        };
+    }
+    if rest.starts_with('[') && rest.contains(']') {
+        if let Some((_, inner)) = rest.split_once(']') {
+            let inner = normalize_go_type_text(inner);
+            return if matches!(inner.as_str(), "byte" | "uint8") {
+                "[]byte".to_string()
+            } else {
+                format!("[]{inner}")
+            };
+        }
+    }
+    if rest.starts_with("map[") || rest.starts_with("struct") || rest == "object" {
+        return "object".to_string();
+    }
+    if rest == "interface{}" || rest == "any" {
+        return "any".to_string();
+    }
+    if rest.starts_with("func(") || rest.starts_with("chan ") || rest.starts_with("<-chan ") {
+        return rest.to_string();
+    }
+    map_go_named_type(rest)
+}
+
+fn map_go_named_type(raw: &str) -> String {
+    let raw = raw.trim();
+    if let Some(inner) = raw
+        .strip_prefix("sql.Null[")
+        .and_then(|x| x.strip_suffix(']'))
+    {
+        let inner = normalize_go_type_text(inner);
+        return with_pointer(inner, true);
+    }
+    match raw {
+        "sql.NullString" | "sql.NullTime" => return "*string".to_string(),
+        "sql.NullBool" => return "*bool".to_string(),
+        "sql.NullInt64" | "sql.NullInt32" | "sql.NullInt16" => {
+            let t = raw.trim_start_matches("sql.Null");
+            return format!("*{}", t.to_lowercase());
+        }
+        "sql.NullByte" => return "*byte".to_string(),
+        "sql.NullFloat64" => return "*float64".to_string(),
+        "sql.RawBytes" => return "[]byte".to_string(),
+        "time.Time" => return "string".to_string(),
+        "time.Duration" => return "int64".to_string(),
+        "json.RawMessage" => return "json.RawMessage".to_string(),
+        "json.Number" => return "string".to_string(),
+        "gorm.DeletedAt" => return "*string".to_string(),
+        "datatypes.JSON" | "datatypes.JSONB" => return "object".to_string(),
+        _ => {}
+    }
+    if let Some(rest) = raw.strip_prefix("pgtype.") {
+        if let Some(base) = pgtype_base(rest) {
+            return with_pointer(base.to_string(), true);
+        }
+    }
+    if let Some(rest) = raw.strip_prefix("null.") {
+        if let Some(mapped) = null_pkg_type(rest) {
+            return mapped;
+        }
+    }
+    if let Some((pkg, name)) = raw.rsplit_once('.') {
+        if name == "NullUUID" && pkg.to_lowercase().contains("uuid") {
+            return "*string".to_string();
+        }
+        if name == "UUID" && pkg.to_lowercase().contains("uuid") {
+            return "string".to_string();
+        }
+        if let Some(base) = pgtype_base(name) {
+            let pkg_last = pkg.rsplit('.').next().unwrap_or(pkg);
+            if pkg_last == "pgtype" {
+                return with_pointer(base.to_string(), true);
+            }
+        }
+    }
+    raw.to_string()
+}
+
+fn pgtype_base(name: &str) -> Option<&'static str> {
+    match name {
+        "Text" | "Varchar" | "Bpchar" | "Name" | "UUID" | "Date" | "Timestamp" | "Timestamptz"
+        | "Time" | "Timetz" | "Interval" | "Inet" | "CIDR" | "MACAddr" | "TSVector" | "XML" => {
+            Some("string")
+        }
+        "Bool" => Some("bool"),
+        "Int2" => Some("int16"),
+        "Int4" => Some("int32"),
+        "Int8" => Some("int64"),
+        "Float4" => Some("float32"),
+        "Float8" | "Numeric" => Some("float64"),
+        "Bytea" => Some("[]byte"),
+        "JSON" | "JSONB" => Some("object"),
+        _ => None,
+    }
+}
+
+fn null_pkg_type(name: &str) -> Option<String> {
+    match name {
+        "String" | "Time" => Some("*string".to_string()),
+        "Bool" => Some("*bool".to_string()),
+        "Int" | "Int64" => Some("*int64".to_string()),
+        "Int32" => Some("*int32".to_string()),
+        "Float64" => Some("*float64".to_string()),
+        _ => None,
     }
 }

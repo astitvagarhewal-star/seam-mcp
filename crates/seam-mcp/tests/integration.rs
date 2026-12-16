@@ -363,6 +363,186 @@ fn mcp_stdio_tools_list_and_call() {
     assert!(got_trace, "tools/call trace_seam did not return the route");
 }
 
+/// End-to-end MCP flow over stdio against a cold copy of
+/// examples/broken-fullstack: the first `verify_seams` call must index the
+/// repo into SQLite and run the diff/verify pass, followed by
+/// `find_dead_contracts` / `trace_seam` / `seam_map`, plus rejection of a
+/// traversal path filter.
+#[test]
+fn mcp_end_to_end_index_diff_verify_flow() {
+    use serde_json::Value;
+    use std::io::{BufRead, BufReader, Write};
+
+    let root = temp_fixture("mcp-flow");
+    assert!(
+        !root.join(".seam").exists(),
+        "fixture copy should start without an index"
+    );
+    let bin = env!("CARGO_BIN_EXE_seam-mcp");
+    let mut child = std::process::Command::new(bin)
+        .arg("serve")
+        .current_dir(&root)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+
+    let requests = [
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "integration-test", "version": "0" }
+            }
+        }),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "verify_seams", "arguments": { "severity": "error" } }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": { "name": "find_dead_contracts", "arguments": {} }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": { "name": "trace_seam", "arguments": { "query": "/api/orders" } }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": { "name": "seam_map", "arguments": {} }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": { "name": "verify_seams", "arguments": { "paths": ["../outside"] } }
+        }),
+    ];
+    for req in &requests {
+        writeln!(stdin, "{req}").unwrap();
+    }
+    stdin.flush().unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let mut responses: std::collections::HashMap<u64, Value> = std::collections::HashMap::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline && responses.len() < 7 {
+        if let Ok(line) = rx.recv_timeout(std::time::Duration::from_millis(500)) {
+            if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+                if let Some(id) = v.get("id").and_then(|x| x.as_u64()) {
+                    responses.insert(id, v);
+                }
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(
+        responses.len(),
+        7,
+        "missing JSON-RPC responses: {responses:#?}"
+    );
+
+    // tools/list exposes the four MCP contract tools
+    let list = responses[&2].to_string();
+    for tool in [
+        "verify_seams",
+        "trace_seam",
+        "find_dead_contracts",
+        "seam_map",
+    ] {
+        assert!(list.contains(tool), "tools/list missing {tool}: {list}");
+    }
+
+    let tool_json = |id: u64| -> Value {
+        let text = responses[&id]
+            .pointer("/result/content/0/text")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("tool response {id} missing text: {:?}", responses[&id]));
+        serde_json::from_str(text)
+            .unwrap_or_else(|e| panic!("tool response {id} not JSON ({e}): {text}"))
+    };
+
+    // 1. Cold index + diff + verify in one call on an unindexed fixture.
+    let verify = tool_json(3);
+    assert!(
+        root.join(".seam/seam.db").exists(),
+        "verify_seams must have created the SQLite index"
+    );
+    assert_eq!(verify["count"], 4, "verify result: {verify}");
+    let mismatches = verify["mismatches"].as_array().unwrap();
+    let kinds: Vec<&str> = mismatches
+        .iter()
+        .filter_map(|m| m["kind"].as_str())
+        .collect();
+    for expected in [
+        "FIELD_REMOVED",
+        "MISSING_ENDPOINT",
+        "MISSING_ENV_KEY",
+        "SCHEMA_COLUMN_DRIFT",
+    ] {
+        assert!(kinds.contains(&expected), "missing {expected} in {kinds:?}");
+    }
+
+    // 2. dead contracts
+    let dead = tool_json(4);
+    assert!(dead["count"].as_u64().unwrap_or(0) >= 1, "dead: {dead}");
+    assert!(dead["dead_contracts"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|d| d["kind"] == "unused_route")));
+
+    // 3. trace blast radius
+    let trace = tool_json(5);
+    assert!(trace["producers"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|n| n["name"]
+            .as_str()
+            .is_some_and(|s| s.contains("/api/orders")))));
+    assert!(trace["consumers"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|n| n["name"]
+            .as_str()
+            .is_some_and(|s| s.contains("/api/orders")))));
+
+    // 4. seam map totals
+    let map = tool_json(6);
+    assert!(
+        map["totals"]["route"].as_u64().unwrap_or(0) >= 4,
+        "map: {map}"
+    );
+
+    // 5. path traversal filter is rejected as a JSON-RPC error
+    assert!(
+        responses[&7].get("error").is_some(),
+        "traversal path filter must error: {:?}",
+        responses[&7]
+    );
+    assert!(
+        responses[&7].to_string().contains("workspace root"),
+        "error should explain workspace root constraint: {:?}",
+        responses[&7]
+    );
+}
+
 // ---------- Cross-layer Name & Type Normalization Tests ----------
 
 #[test]
