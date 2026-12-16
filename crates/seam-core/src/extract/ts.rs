@@ -15,9 +15,8 @@ static RE_NEXT_HANDLER: LazyRe = LazyRe::new(
 );
 /// `export const UserSchema = ...` / `const CreateOrder = ...` declarations
 /// that may initialize a Zod or Valibot runtime schema.
-static RE_RUNTIME_DECL: LazyRe = LazyRe::new(
-    r"(?m)^[ \t]*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*",
-);
+static RE_RUNTIME_DECL: LazyRe =
+    LazyRe::new(r"(?m)^[ \t]*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*");
 
 /// Extractor for `.ts/.tsx/.mts/.cts` (Lang::Ts) and `.js/.jsx/.mjs/.cjs` (Lang::Js).
 pub struct TsExtractor(pub Lang);
@@ -264,11 +263,7 @@ fn extract_runtime_schemas(file: &str, text: &str, lang: &str, out: &mut Vec<Con
 
 /// Parse a schema expression starting at `pos` (just after the `=`). Returns
 /// `None` for ordinary values, so non-validator declarations stay untouched.
-fn parse_runtime_schema(
-    text: &str,
-    pos: usize,
-    ignores: &IgnoreLines,
-) -> Option<RuntimeSchema> {
+fn parse_runtime_schema(text: &str, pos: usize, ignores: &IgnoreLines) -> Option<RuntimeSchema> {
     let (path, after_path) = read_callee_path(text, pos)?;
     let brand = if path.starts_with("z.") {
         "zod"
@@ -397,9 +392,14 @@ fn with_null(detail: String) -> String {
 }
 
 fn has_null_modifier(expr: &str) -> bool {
-    ["v.optional(", "v.nullable(", "v.nullish(", "v.undefinedable("]
-        .iter()
-        .any(|modifier| expr.contains(modifier))
+    [
+        "v.optional(",
+        "v.nullable(",
+        "v.nullish(",
+        "v.undefinedable(",
+    ]
+    .iter()
+    .any(|modifier| expr.contains(modifier))
 }
 
 /// Parse a `{ key: validator, ... }` object literal into runtime fields.
@@ -617,9 +617,7 @@ fn read_identifier(text: &str, pos: usize) -> Option<(String, usize)> {
         return None;
     }
     let start = i;
-    while i < bytes.len()
-        && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'$'))
-    {
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'$')) {
         i += 1;
     }
     Some((text[start..i].to_string(), i))
@@ -768,12 +766,7 @@ fn split_ranges(text: &str, start: usize, end: usize) -> Vec<(usize, usize)> {
     ranges
 }
 
-fn push_trimmed_range(
-    text: &str,
-    start: usize,
-    end: usize,
-    ranges: &mut Vec<(usize, usize)>,
-) {
+fn push_trimmed_range(text: &str, start: usize, end: usize, ranges: &mut Vec<(usize, usize)>) {
     let mut start = start;
     let mut end = end.min(text.len());
     while start < end && text.as_bytes()[start].is_ascii_whitespace() {
@@ -822,7 +815,8 @@ fn find_top_level_colon(text: &str, start: usize, end: usize) -> Option<usize> {
 }
 
 /// Recursively collect string/template literals under `node`.
-fn collect_strings<'a>(node: Node<'a>, bytes: &[u8], acc: &mut Vec<(Node<'a>, String)>) {    if matches!(node.kind(), "string" | "template_string") {
+fn collect_strings<'a>(node: Node<'a>, bytes: &[u8], acc: &mut Vec<(Node<'a>, String)>) {
+    if matches!(node.kind(), "string" | "template_string") {
         if let Ok(s) = node.utf8_text(bytes) {
             acc.push((
                 node,

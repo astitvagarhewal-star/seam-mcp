@@ -2644,7 +2644,10 @@ message Legacy {
 "##;
     let nodes = extract_file("legacy.proto", src);
     assert_eq!(proto_field(&nodes, "Legacy.id").detail, "string");
-    assert_eq!(proto_field(&nodes, "Legacy.nickname").detail, "string | null");
+    assert_eq!(
+        proto_field(&nodes, "Legacy.nickname").detail,
+        "string | null"
+    );
     assert_eq!(proto_field(&nodes, "Legacy.tags").detail, "unknown[]");
 }
 
@@ -2885,10 +2888,7 @@ message User {
 }
 "##;
     let nodes = extract_file("options.proto", src);
-    assert_eq!(
-        proto_field(&nodes, "User.id").detail,
-        "string | null"
-    );
+    assert_eq!(proto_field(&nodes, "User.id").detail, "string | null");
     assert_eq!(proto_field(&nodes, "User.email").detail, "string");
     let names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
     for leaked in ["deprecated", "json_name", "reserved", "old_name"] {
@@ -3173,10 +3173,7 @@ const RedactedSchema = z.object({
 "##;
     let nodes = extract_file("filtered-schema.ts", src);
     assert_eq!(runtime_field(&nodes, "PublicSchema.id").detail, "string");
-    assert_eq!(
-        runtime_field(&nodes, "PublicSchema.email").detail,
-        "string"
-    );
+    assert_eq!(runtime_field(&nodes, "PublicSchema.email").detail, "string");
     assert_absent(&nodes, "PublicSchema.secret");
     assert_eq!(runtime_field(&nodes, "RedactedSchema.id").detail, "string");
     assert_absent(&nodes, "RedactedSchema.secret");
@@ -3212,7 +3209,10 @@ const OrderSchema = z.object({
         runtime_field(&nodes, "OrderSchema.address").detail,
         "object"
     );
-    assert_eq!(runtime_field(&nodes, "OrderSchema.lines").detail, "unknown[]");
+    assert_eq!(
+        runtime_field(&nodes, "OrderSchema.lines").detail,
+        "unknown[]"
+    );
 }
 
 #[test]
@@ -3286,10 +3286,7 @@ const DataSchema = v.object({
 "##;
     let nodes = extract_file("data-schema.ts", src);
     assert_eq!(runtime_field(&nodes, "DataSchema.tags").detail, "unknown[]");
-    assert_eq!(
-        runtime_field(&nodes, "DataSchema.status").detail,
-        "string"
-    );
+    assert_eq!(runtime_field(&nodes, "DataSchema.status").detail, "string");
     assert_eq!(
         runtime_field(&nodes, "DataSchema.nativeStatus").detail,
         "string"
@@ -3449,10 +3446,7 @@ const UserSchema = z.object({
 "##;
     let nodes = extract_file("web/commented-schema.ts", src);
     assert_eq!(runtime_field(&nodes, "UserSchema.id").detail, "string");
-    assert_eq!(
-        runtime_field(&nodes, "UserSchema.email").detail,
-        "string"
-    );
+    assert_eq!(runtime_field(&nodes, "UserSchema.email").detail, "string");
     assert!(
         !nodes.iter().any(|n| n.name.contains("primary")),
         "comments must not become schema fields"
@@ -3473,10 +3467,7 @@ const UserSchema = z.object({
         runtime_field(&nodes, "UserSchema.address").detail,
         "AddressSchema"
     );
-    assert_eq!(
-        runtime_field(&nodes, "UserSchema.tags").detail,
-        "unknown[]"
-    );
+    assert_eq!(runtime_field(&nodes, "UserSchema.tags").detail, "unknown[]");
 }
 
 #[test]
@@ -3488,7 +3479,120 @@ const config = { retries: 3 };
 "##;
     let nodes = extract_file("web/plain.ts", src);
     assert!(
-        nodes.iter().all(|n| n.shape != "zod" && n.shape != "valibot"),
+        nodes
+            .iter()
+            .all(|n| n.shape != "zod" && n.shape != "valibot"),
         "ordinary const declarations must not become runtime schemas"
     );
+}
+
+#[test]
+fn multi_format_fixture_extracts_proto_zod_and_valibot() {
+    let proto = include_str!("../../../examples/multi-format-contracts/proto/orders.proto");
+    let proto_nodes = extract_file("proto/orders.proto", proto);
+    assert_eq!(proto_field(&proto_nodes, "Order").shape, "message");
+    assert_eq!(proto_field(&proto_nodes, "Order.id").detail, "string");
+    assert_eq!(
+        proto_field(&proto_nodes, "Order.status").detail,
+        "OrderStatus"
+    );
+    assert_eq!(
+        proto_field(&proto_nodes, "Order.lines").detail,
+        "OrderLine[]"
+    );
+    assert_eq!(proto_field(&proto_nodes, "Order.metadata").detail, "object");
+    assert_eq!(
+        proto_field(&proto_nodes, "Order.created_at").detail,
+        "string"
+    );
+    assert_eq!(
+        proto_field(&proto_nodes, "Order.shipping_address").detail,
+        "Address"
+    );
+    assert_eq!(
+        proto_field(&proto_nodes, "Order.payment").detail,
+        "card_token|invoice_id"
+    );
+    assert_eq!(
+        proto_field(&proto_nodes, "Order.card_token").detail,
+        "string | null"
+    );
+    assert_eq!(
+        proto_field(&proto_nodes, "Order.coupon_code").detail,
+        "string | null"
+    );
+    assert_absent(&proto_nodes, "Order.fraud_fingerprint");
+    assert_eq!(
+        proto_field(&proto_nodes, "OrderStatus").detail,
+        "ORDER_STATUS_UNSPECIFIED|PENDING|PAID|SHIPPED"
+    );
+
+    let ts = include_str!("../../../examples/multi-format-contracts/web/order-schemas.ts");
+    let ts_nodes = extract_file("web/order-schemas.ts", ts);
+    assert_eq!(runtime_field(&ts_nodes, "OrderSchema").shape, "zod");
+    assert_eq!(runtime_field(&ts_nodes, "OrderSchema.id").detail, "string");
+    assert_eq!(
+        runtime_field(&ts_nodes, "OrderSchema.customerEmail").detail,
+        "string"
+    );
+    assert_eq!(
+        runtime_field(&ts_nodes, "OrderSchema.status").detail,
+        "string"
+    );
+    assert_eq!(
+        runtime_field(&ts_nodes, "OrderSchema.lines").detail,
+        "unknown[]"
+    );
+    assert_eq!(
+        runtime_field(&ts_nodes, "OrderSchema.metadata").detail,
+        "object"
+    );
+    assert_eq!(
+        runtime_field(&ts_nodes, "OrderSchema.createdAt").detail,
+        "string"
+    );
+    assert_eq!(
+        runtime_field(&ts_nodes, "OrderSchema.shippingAddress").detail,
+        "object"
+    );
+    assert_eq!(
+        runtime_field(&ts_nodes, "OrderSchema.couponCode").detail,
+        "string | null"
+    );
+    assert_eq!(
+        runtime_field(&ts_nodes, "OrderSchema.trackingUrl").detail,
+        "string | null"
+    );
+    assert_absent(&ts_nodes, "OrderSchema.fraudFingerprint");
+
+    assert_eq!(
+        runtime_field(&ts_nodes, "CreateOrderInputSchema").shape,
+        "valibot"
+    );
+    assert_eq!(
+        runtime_field(&ts_nodes, "CreateOrderInputSchema.customerEmail").detail,
+        "string"
+    );
+    assert_eq!(
+        runtime_field(&ts_nodes, "CreateOrderInputSchema.lines").detail,
+        "unknown[]"
+    );
+    assert_eq!(
+        runtime_field(&ts_nodes, "CreateOrderInputSchema.couponCode").detail,
+        "string | null"
+    );
+
+    assert_eq!(
+        runtime_field(&ts_nodes, "OrderSummarySchema").shape,
+        "valibot"
+    );
+    assert_eq!(
+        runtime_field(&ts_nodes, "OrderSummarySchema.id").detail,
+        "string"
+    );
+    assert_eq!(
+        runtime_field(&ts_nodes, "OrderSummarySchema.status").detail,
+        "string"
+    );
+    assert_absent(&ts_nodes, "OrderSummarySchema.fraudFingerprint");
 }

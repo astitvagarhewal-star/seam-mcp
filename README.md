@@ -237,8 +237,9 @@ All `paths` / `file` / `scope` filters must stay inside the workspace root; trav
 | :--- | :--- | :--- |
 | **Backend Services** | Rust, Python, Go, TypeScript/JavaScript | HTTP routes (Axum attributes + chained routers, Actix `web::resource`, FastAPI/Flask, Go `net/http`/gin/echo, Express, Next.js App Router handlers), JSON DTO fields with Serde/Pydantic rename rules, SQL strings / `sqlx` macros |
 | **Frontend Clients** | TypeScript / JavaScript | `fetch` / `axios` / React Query endpoints, Express routes, Drizzle `pgTable` columns, expected response interfaces/types (including `Readonly<...>`/intersections) |
+| **Runtime Validators** | TypeScript / JavaScript (Zod v3/v4, Valibot v1) | `z.object` / `v.object` schema fields, optional/nullable traits, arrays, enums, nested objects, plain schema references, `.extend` / `.pick` / `.omit` and `v.partial` / `v.pick` / `v.omit` |
 | **Data & Schemas** | SQL migrations, Prisma | Tables and columns (`CREATE TABLE`, `ALTER TABLE ADD/DROP/RENAME COLUMN`), column types, `@map`/`@@map`; constraints and Prisma relation fields are ignored |
-| **Schema Contracts** | GraphQL SDL (`.graphql` / `.gql`), OpenAPI 3.x / Swagger 2.0 (`openapi.*` / `swagger.*`, or any JSON/YAML root declaring `openapi`/`swagger`) | `type` / `input` / `interface` / `enum` / `scalar` / `union` members, schema properties with `required` / `nullable` optionality, `$ref` targets and `format` normalization |
+| **Schema Contracts** | GraphQL SDL (`.graphql` / `.gql`), OpenAPI 3.x / Swagger 2.0 (`openapi.*` / `swagger.*`, or any JSON/YAML root declaring `openapi`/`swagger`), Protobuf (`.proto`, proto2 & proto3) | GraphQL definitions and fields, OpenAPI properties with `required` / `nullable` optionality, `$ref` targets and `format` normalization, Protobuf messages/nested messages/enums/oneof/maps, scalar and well-known type normalization |
 | **Configuration** | `.env` / `.env.example`, `docker-compose*.yml` | Variable key names referenced across backend/frontend/compose boundaries (values omitted; quoted keys, `export`, and inline compose map/list forms supported) |
 | **Env Reads** | Rust, TypeScript/JavaScript, Python, Go | `std::env::var`/`var_os`, `env!`/`option_env!`, `process.env`, `os.getenv`/`os.environ`, `os.Getenv`/`os.LookupEnv` |
 
@@ -267,6 +268,33 @@ Both JSON and YAML documents are supported without extra dependencies. Schemas a
 - `$ref` properties keep the referenced schema name (e.g. `#/components/schemas/Address` → `Address`) so references stay traceable across files.
 - `format` refines the wire primitive: `uuid`, `date-time`, `email` → `string`; `int32`, `int64`, `float`, `double` → `number`.
 - `allOf` members are merged (including `$ref` members), so composed schemas expose the full field set. `description` block scalars, `example`, and other metadata keys are ignored.
+
+### Protobuf
+
+`.proto` files (proto2 and proto3) are parsed without a compiler or external dependency. `message`, nested `message`, `enum`, and field declarations become contract nodes; `service`, `rpc`, `option`, `reserved`, `extensions`, imports, and comments are skipped.
+
+| Protobuf type | Normalized detail |
+| :--- | :--- |
+| `string`, `bytes`, `google.protobuf.Timestamp`, `Duration`, `FieldMask`, `StringValue`, `BytesValue` | `string` |
+| `int32`/`int64`/`uint32`/`uint64`/`sint*`/`fixed*`/`sfixed*`, `float`, `double`, numeric wrappers | `number` |
+| `bool`, `google.protobuf.BoolValue` | `boolean` |
+| `google.protobuf.Struct`, `google.protobuf.Any`, `google.protobuf.Value`, `map<K, V>` | `object` |
+| `google.protobuf.ListValue` | `unknown[]` |
+| `repeated T` | `T[]` (`unknown[]` for scalars) |
+| message / enum references | reference name preserved |
+
+Nested messages are qualified (`Outer.Inner`, with fields named `Outer.Inner.field`). Enums contribute both the member list (`PENDING|PAID|SHIPPED`) and per-value nodes. `optional` fields and every `oneof` member carry the ` | null` optionality suffix; a `oneof` group also gets its own node whose detail lists its members.
+
+### Zod & Valibot Runtime Schemas
+
+Runtime validators in TypeScript/JavaScript files are indexed next to static `interface`/`type` declarations, so a codebase that abandoned TypeScript types for runtime schemas is still covered. The schema symbol comes from the declaration (`export const UserSchema = z.object(...)`), the schema node's shape is `zod` or `valibot`, and fields are named `UserSchema.field`.
+
+Supported APIs:
+
+- **Zod v3/v4:** `z.object`, `z.strictObject`, `z.looseObject`; `.optional()`, `.nullable()`, `.nullish()`, `.default(...)`; `z.array(...)` and chained `.array()`; `z.enum([...])`, `z.nativeEnum(...)`; `z.iso.datetime()`, `z.iso.date()`, `z.iso.time()`, `z.uuid()`; `z.string()`, `z.number()`, `z.bigint()`, `z.boolean()`, `z.date()`; `z.coerce.*`; `.extend(...)`, `.pick(...)`, `.omit(...)`.
+- **Valibot v1:** `v.object`, `v.strictObject`, `v.looseObject`; `v.optional`, `v.nullable`, `v.nullish`, `v.undefinedable`; `v.array`, `v.picklist`, `v.enum`; `v.pipe(...)` (actions are ignored, optional traits are honored); `v.string`, `v.number`, `v.bigint`, `v.boolean`, `v.date`; `v.partial(...)`, `v.pick(...)`, `v.omit(...)`.
+
+Optional/nullable/nullish fields and members of a partial schema receive the ` | null` suffix. Nested object validators become `object`, arrays become `unknown[]`, and a bare schema identifier (for example `address: AddressSchema`) is preserved as a named reference. Ordinary `const` values are not treated as schemas.
 
 ### Inline Suppression (`seam-ignore`)
 
@@ -310,16 +338,26 @@ CREATE TABLE users (
 );
 ```
 
+```proto
+message User {
+  string id = 1;
+  string password_hash = 2; // seam-ignore
+  string email = 3;
+}
+```
+
 Semantics:
 
 - An inline directive suppresses the contract node anchored to that line (field, property, column, enum value).
 - A standalone comment containing `seam-ignore` suppresses its own line **and** the next line, which covers Rust attributes above a field and multi-line declarations.
 - Directives are recognized only inside real comments (`//`, `#`, `--`, `/*`), never inside string literals; `#[...]`/`#![...]` Rust attributes are not comments.
-- Supported across TypeScript/JavaScript, Rust, Python (Pydantic, `TypedDict`, `@dataclass`), Go struct tags, SQL DDL/migrations, GraphQL SDL, and OpenAPI YAML.
+- Supported across TypeScript/JavaScript (including Zod/Valibot runtime schemas), Rust, Python (Pydantic, `TypedDict`, `@dataclass`), Go struct tags, SQL DDL/migrations, GraphQL SDL, OpenAPI YAML, and Protobuf `.proto` files.
 
 ## Verification & Demo Fixture
 
 The repository includes an intentionally broken polyglot workspace in `examples/broken-fullstack/` (a Rust/Axum backend, TypeScript API client, and SQL migrations, including `002_drop_name.sql` which drops a column still selected by the backend). It seeds 4 errors (`FIELD_REMOVED`, `MISSING_ENDPOINT`, `MISSING_ENV_KEY`, `SCHEMA_COLUMN_DRIFT`) plus 4 `ORPHAN_ENV_VAR` warnings.
+
+A second, extraction-focused fixture in `examples/multi-format-contracts/` pairs a Protobuf `Order` schema with Zod and Valibot equivalents; the extractor test suite indexes both layers and asserts the normalized field contracts.
 
 mcp-name: io.github.astitvagarhewal-star/seam-mcp
 
