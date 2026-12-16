@@ -28,7 +28,8 @@ pub fn run_hook_post_edit() -> anyhow::Result<()> {
         .try_init();
     let mut buf = String::new();
     // Invalid UTF-8 or other read errors must not break the agent loop
-    if std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf).is_err() {
+    if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf) {
+        tracing::warn!(error = %e, "hook stdin read failed");
         return Ok(());
     }
     match handle_payload(&buf) {
