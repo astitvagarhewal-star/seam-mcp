@@ -152,6 +152,46 @@ fn check_fields(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
         .iter()
         .filter(|n| n.kind == NodeKind::Column && n.lang == "prisma" && n.shape == "present")
         .collect();
+    // Protobuf messages/fields are cross-format producers for runtime schemas
+    // (Zod/Valibot) and other wire consumers, matched across naming styles.
+    let proto_structs: Vec<&ContractNode> = nodes
+        .iter()
+        .filter(|n| {
+            n.kind == NodeKind::JsonField
+                && n.lang == "proto"
+                && !n.name.contains('.')
+                && n.shape == "message"
+        })
+        .collect();
+    let proto_fields: Vec<&ContractNode> = nodes
+        .iter()
+        .filter(|n| {
+            n.kind == NodeKind::JsonField
+                && n.lang == "proto"
+                && n.name.contains('.')
+                && n.detail != "enum_value"
+        })
+        .collect();
+    let proto_enums: HashSet<&str> = nodes
+        .iter()
+        .filter(|n| {
+            n.kind == NodeKind::JsonField
+                && n.lang == "proto"
+                && !n.name.contains('.')
+                && n.shape == "enum"
+        })
+        .map(|n| n.name.as_str())
+        .collect();
+    let proto_messages: HashSet<&str> = proto_structs.iter().map(|n| n.name.as_str()).collect();
+    let runtime_schemas: HashSet<&str> = nodes
+        .iter()
+        .filter(|n| {
+            n.kind == NodeKind::JsonField
+                && !n.name.contains('.')
+                && matches!(n.shape.as_str(), "zod" | "valibot")
+        })
+        .map(|n| n.name.as_str())
+        .collect();
 
     // Collect interface names that have shared type definitions - these are validated by check_shared_types
     let shared_type_interfaces: HashSet<String> = nodes
@@ -251,6 +291,77 @@ fn check_fields(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
             continue; // matched, no need to check Prisma
         }
 
+        // No Rust/Python/Go struct matched: try a Protobuf message producer.
+        // A runtime schema such as `OrderSchema` maps to message `Order`.
+        if backend_struct.is_none() {
+            let proto_struct = proto_structs
+                .iter()
+                .find(|s| schema_name_matches(&s.name, sname));
+            if let Some(pstruct) = proto_struct {
+                let prod = proto_fields.iter().find(|f| {
+                    f.shape == pstruct.name
+                        && f.name
+                            .split_once('.')
+                            .is_some_and(|(_, w)| field_names_match(w, field))
+                });
+                if let Some(p) = prod {
+                    let a = canonical_proto_type(&p.detail, &proto_enums, &proto_messages);
+                    let b = CanonicalType::from_lang(&cf.lang, &cf.detail);
+                    let backend_null = Nullability::from_type_annotation(&p.lang, &p.detail);
+                    let frontend_null = Nullability::from_type_annotation(&cf.lang, &cf.detail);
+                    let nullability_issue =
+                        NullabilitySeverity::from_nullability(backend_null, frontend_null);
+                    if a != CanonicalType::Unknown && b != CanonicalType::Unknown && a != b {
+                        let severity = nullability_issue
+                            .map(|s| match s {
+                                NullabilitySeverity::Breaking => Severity::Error,
+                                NullabilitySeverity::Warning => Severity::Warning,
+                            })
+                            .unwrap_or(Severity::Warning);
+                        out.push(Mismatch {
+                            kind: MismatchKind::TypeMismatch,
+                            severity,
+                            message: format!(
+                                "`{}` type drift: protobuf `{}` vs frontend `{}`",
+                                cf.name, p.detail, cf.detail
+                            ),
+                            producer: Some(p.node_ref()),
+                            consumer: Some(cf.node_ref()),
+                        });
+                    } else if let Some(severity_enum) = nullability_issue {
+                        let severity = match severity_enum {
+                            NullabilitySeverity::Breaking => Severity::Error,
+                            NullabilitySeverity::Warning => Severity::Warning,
+                        };
+                        out.push(Mismatch {
+                            kind: MismatchKind::TypeMismatch,
+                            severity,
+                            message: format!(
+                                "`{}` nullability drift: protobuf `{}` vs frontend `{}`",
+                                cf.name, p.detail, cf.detail
+                            ),
+                            producer: Some(p.node_ref()),
+                            consumer: Some(cf.node_ref()),
+                        });
+                    }
+                } else if Nullability::from_type_annotation(&cf.lang, &cf.detail)
+                    != Nullability::Optional
+                {
+                    out.push(Mismatch {
+                        kind: MismatchKind::FieldRemoved,
+                        severity: Severity::Error,
+                        message: format!(
+                            "`{}` field `{field}` has no matching field in Protobuf message `{}`",
+                            cf.name, pstruct.name
+                        ),
+                        producer: Some(pstruct.node_ref()),
+                        consumer: Some(cf.node_ref()),
+                    });
+                }
+                continue;
+            }
+        }
+
         // No match in backend struct fields - try Prisma columns (snake_case <-> camelCase)
         // Prisma table name (from @@map or lowercased model) should match TypeScript interface name
         // e.g., Prisma model User @@map("users") -> table "users", column "users.avatar_url"
@@ -270,6 +381,11 @@ fn check_fields(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
         });
         match prisma_match {
             None => {
+                // Runtime validator schemas (Zod/Valibot) with no corresponding
+                // backend/proto schema are local frontend contracts, not drift.
+                if backend_struct.is_none() && runtime_schemas.contains(sname) {
+                    continue;
+                }
                 // No match in backend struct or Prisma - report error
                 // Use backend struct as producer ref if available, else first Prisma column for table
                 let producer_ref = backend_struct.map(|s| s.node_ref()).or_else(|| {
@@ -822,6 +938,47 @@ fn field_names_match(producer_field: &str, consumer_field: &str) -> bool {
         || camel_to_snake(consumer_field) == producer_field
 }
 
+/// Match a producer schema/message name to a consumer schema name. Runtime
+/// validator schemas conventionally append `Schema` to the wire type name.
+fn schema_name_matches(producer: &str, consumer_schema: &str) -> bool {
+    if canonical_name(producer) == canonical_name(consumer_schema) {
+        return true;
+    }
+    consumer_schema
+        .strip_suffix("Schema")
+        .filter(|base| !base.is_empty())
+        .is_some_and(|base| canonical_name(producer) == canonical_name(base))
+}
+
+/// Canonicalize a Protobuf field detail. Scalars are already normalized by the
+/// extractor; resolve enum references to strings and message references to
+/// objects so type drift against TS/runtime schemas is detected.
+fn canonical_proto_type(
+    detail: &str,
+    enums: &HashSet<&str>,
+    messages: &HashSet<&str>,
+) -> CanonicalType {
+    let t = detail.trim();
+    let base = t
+        .split('|')
+        .map(str::trim)
+        .find(|p| !p.is_empty() && *p != "null" && *p != "undefined")
+        .unwrap_or(t)
+        .trim_start_matches('(')
+        .trim_end_matches(')')
+        .trim();
+    if base.ends_with("[]") {
+        return CanonicalType::Array;
+    }
+    if enums.contains(base) {
+        return CanonicalType::String;
+    }
+    if messages.contains(base) {
+        return CanonicalType::Object;
+    }
+    CanonicalType::from_ts(base)
+}
+
 // ---------- trace_seam ----------
 
 #[derive(Clone, Debug, Serialize)]
@@ -845,7 +1002,10 @@ pub fn trace(nodes: &[ContractNode], query: &str, file: Option<&str>) -> TraceRe
     let mut producers = Vec::new();
     let mut consumers = Vec::new();
     for n in matches {
-        if n.kind.is_producer() || (n.kind == NodeKind::JsonField && n.lang == "rust") {
+        if n.kind.is_producer()
+            || (n.kind == NodeKind::JsonField
+                && matches!(n.lang.as_str(), "rust" | "python" | "go" | "proto"))
+        {
             producers.push(n.clone());
         } else {
             consumers.push(n.clone());

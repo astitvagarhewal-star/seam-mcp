@@ -3843,6 +3843,36 @@ const config = { retries: 3 };
 }
 
 #[test]
+fn multi_format_fixture_verifies_clean_and_detects_type_mismatch() {
+    use seam_core::diff;
+    use seam_core::ir::MismatchKind;
+
+    let proto = include_str!("../../../examples/multi-format-contracts/proto/orders.proto");
+    let ts = include_str!("../../../examples/multi-format-contracts/web/order-schemas.ts");
+    let verify_pair = |ts_src: &str| {
+        let mut nodes = extract_file("proto/orders.proto", proto);
+        nodes.extend(extract_file("web/order-schemas.ts", ts_src));
+        diff::verify(&nodes)
+    };
+
+    let baseline = verify_pair(ts);
+    assert!(
+        baseline.is_empty(),
+        "aligned Protobuf/Zod/Valibot fields must not produce mismatches: {baseline:#?}"
+    );
+
+    let mismatched_ts = ts.replacen("quantity: z.number(),", "quantity: z.string(),", 1);
+    assert_ne!(mismatched_ts, ts, "test mutation must apply");
+    let mismatches = verify_pair(&mismatched_ts);
+    assert!(
+        mismatches.iter().any(|m| {
+            m.kind == MismatchKind::TypeMismatch && m.message.contains("OrderLineSchema.quantity")
+        }),
+        "expected TYPE_MISMATCH for OrderLineSchema.quantity, got: {mismatches:#?}"
+    );
+}
+
+#[test]
 fn multi_format_fixture_extracts_proto_zod_and_valibot() {
     let proto = include_str!("../../../examples/multi-format-contracts/proto/orders.proto");
     let proto_nodes = extract_file("proto/orders.proto", proto);
