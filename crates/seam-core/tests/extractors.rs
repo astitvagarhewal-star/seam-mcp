@@ -7551,3 +7551,819 @@ fn avro_unnamed_root_and_malformed_inputs_are_safe() {
     );
     let _ = extract_file("schemas/deep.avsc", &deep_objects);
 }
+
+// ---------------------------------------------------------------------------
+// Phase 8: SQL DDL & migration replay hardening
+// ---------------------------------------------------------------------------
+
+fn node_named<'a>(
+    nodes: &'a [seam_core::ir::ContractNode],
+    kind: NodeKind,
+    name: &str,
+    shape: &str,
+) -> &'a seam_core::ir::ContractNode {
+    nodes
+        .iter()
+        .find(|n| n.kind == kind && n.name == name && n.shape == shape)
+        .unwrap_or_else(|| {
+            panic!(
+                "missing {kind:?} `{name}` ({shape}); got: {:?}",
+                nodes
+                    .iter()
+                    .filter(|n| n.kind == kind)
+                    .map(|n| (n.name.as_str(), n.shape.as_str(), n.detail.as_str()))
+                    .collect::<Vec<_>>()
+            )
+        })
+}
+
+fn sql_enum_node<'a>(
+    nodes: &'a [seam_core::ir::ContractNode],
+    name: &str,
+    shape: &str,
+) -> &'a seam_core::ir::ContractNode {
+    nodes
+        .iter()
+        .find(|n| n.kind == NodeKind::JsonField && n.name == name && n.shape == shape)
+        .unwrap_or_else(|| {
+            panic!(
+                "missing SQL enum node `{name}` ({shape}); got: {:?}",
+                nodes
+                    .iter()
+                    .filter(|n| n.kind == NodeKind::JsonField)
+                    .map(|n| (n.name.as_str(), n.shape.as_str(), n.detail.as_str()))
+                    .collect::<Vec<_>>()
+            )
+        })
+}
+
+#[test]
+fn sql_create_type_enum_emits_enum_and_value_nodes() {
+    let src = r##"
+CREATE TYPE order_status AS ENUM ('pending', 'paid', 'shipped');
+"##;
+    let nodes = extract_file("migrations/001_types.sql", src);
+    let marker = sql_enum_node(&nodes, "order_status", "enum");
+    assert_eq!(marker.detail, "pending|paid|shipped");
+    assert_eq!(marker.line, 2);
+    for (value, line) in [("pending", 2), ("paid", 2), ("shipped", 2)] {
+        let node = sql_enum_node(&nodes, &format!("order_status.{value}"), "order_status");
+        assert_eq!(node.detail, "enum_value");
+        assert_eq!(node.line, line);
+    }
+    assert!(nodes
+        .iter()
+        .all(|n| n.lang == "sql" && n.kind == NodeKind::JsonField));
+}
+
+#[test]
+fn sql_create_type_enum_quoted_labels_and_multiline_values() {
+    let src = r##"
+CREATE TYPE "mood" AS ENUM (
+  'it''s fine',
+  'happy',
+  'sad'
+);
+"##;
+    let nodes = extract_file("migrations/002_mood.sql", src);
+    let marker = sql_enum_node(&nodes, "mood", "enum");
+    assert_eq!(marker.detail, "it's fine|happy|sad");
+    let esc = sql_enum_node(&nodes, "mood.it's fine", "mood");
+    assert_eq!(esc.detail, "enum_value");
+    assert_eq!(esc.line, 3);
+    assert_eq!(sql_enum_node(&nodes, "mood.happy", "mood").line, 4);
+    assert_eq!(sql_enum_node(&nodes, "mood.sad", "mood").line, 5);
+}
+
+#[test]
+fn sql_create_type_enum_seam_ignore_declaration_and_values() {
+    let src = r##"
+/* seam-ignore */
+CREATE TYPE hidden_kind AS ENUM ('a', 'b');
+
+CREATE TYPE visibility AS ENUM (
+  'public',
+  'internal', -- seam-ignore
+  -- seam-ignore
+  'secret',
+  'archived'
+);
+"##;
+    let nodes = extract_file("migrations/003_visibility.sql", src);
+    assert_absent(&nodes, "hidden_kind");
+    assert_absent(&nodes, "hidden_kind.a");
+    assert_absent(&nodes, "hidden_kind.b");
+    // The enum summary keeps every label, matching proto/graphql conventions,
+    // while ignored values produce no `Type.VALUE` nodes.
+    let marker = sql_enum_node(&nodes, "visibility", "enum");
+    assert_eq!(marker.detail, "public|internal|secret|archived");
+    assert!(nodes.iter().any(|n| n.name == "visibility.public"));
+    assert!(nodes.iter().any(|n| n.name == "visibility.archived"));
+    assert_absent(&nodes, "visibility.internal");
+    assert_absent(&nodes, "visibility.secret");
+}
+
+#[test]
+fn sql_alter_add_column_variants() {
+    let src = r##"
+CREATE TABLE users (
+  id INTEGER PRIMARY KEY
+);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT NOT NULL;
+ALTER TABLE users ADD age INTEGER DEFAULT 0;
+ALTER TABLE users ADD COLUMN status VARCHAR(16) DEFAULT 'active';
+"##;
+    let nodes = extract_file("migrations/004_add.sql", src);
+    let email = column_node(&nodes, "users.email");
+    assert_eq!(email.shape, "present");
+    assert_eq!(email.detail, "TEXT NOT NULL");
+    assert_eq!(email.line, 5);
+    let age = column_node(&nodes, "users.age");
+    assert_eq!(age.shape, "present");
+    assert_eq!(age.detail, "INTEGER DEFAULT 0");
+    let status = column_node(&nodes, "users.status");
+    assert_eq!(status.detail, "VARCHAR(16) DEFAULT 'active'");
+}
+
+#[test]
+fn sql_alter_drop_column_variants_and_constraints_ignored() {
+    let src = r##"
+CREATE TABLE t (id INT, legacy TEXT, gone BOOLEAN);
+ALTER TABLE t DROP COLUMN IF EXISTS legacy;
+ALTER TABLE t DROP gone;
+ALTER TABLE t DROP CONSTRAINT t_legacy_check;
+ALTER TABLE t DROP INDEX idx_gone;
+ALTER TABLE t DROP PRIMARY KEY;
+"##;
+    let nodes = extract_file("migrations/005_drop.sql", src);
+    let cols: Vec<(&str, &str)> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Column)
+        .map(|n| (n.name.as_str(), n.shape.as_str()))
+        .collect();
+    assert!(cols.contains(&("t.id", "present")));
+    assert!(cols.contains(&("t.legacy", "dropped")));
+    assert!(cols.contains(&("t.gone", "dropped")));
+    let dropped: Vec<&str> = cols
+        .iter()
+        .filter(|(_, shape)| *shape == "dropped")
+        .map(|(name, _)| *name)
+        .collect();
+    assert_eq!(dropped, vec!["t.legacy", "t.gone"]);
+    assert_absent(&nodes, "t.constraint");
+    assert_absent(&nodes, "t.index");
+}
+
+#[test]
+fn sql_alter_rename_column_replays_detail() {
+    let src = r##"
+CREATE TABLE products (
+  id INTEGER PRIMARY KEY,
+  description TEXT NOT NULL
+);
+ALTER TABLE products RENAME COLUMN description TO product_description;
+"##;
+    let nodes = extract_file("migrations/006_rename.sql", src);
+    let present = node_named(&nodes, NodeKind::Column, "products.description", "present");
+    assert_eq!(present.detail, "TEXT NOT NULL");
+    let dropped = node_named(&nodes, NodeKind::Column, "products.description", "dropped");
+    assert_eq!(dropped.line, 6);
+    let new_col = node_named(
+        &nodes,
+        NodeKind::Column,
+        "products.product_description",
+        "present",
+    );
+    assert_eq!(new_col.detail, "TEXT NOT NULL");
+    assert_eq!(new_col.line, 6);
+}
+
+#[test]
+fn sql_alter_rename_column_without_column_keyword() {
+    let src = r##"
+CREATE TABLE products (id INT, old_name TEXT);
+ALTER TABLE products RENAME old_name TO new_name;
+"##;
+    let nodes = extract_file("migrations/007_rename_bare.sql", src);
+    assert_eq!(
+        node_named(&nodes, NodeKind::Column, "products.old_name", "dropped").line,
+        3
+    );
+    let new_col = node_named(&nodes, NodeKind::Column, "products.new_name", "present");
+    assert_eq!(new_col.detail, "TEXT");
+    assert_eq!(new_col.line, 3);
+}
+
+#[test]
+fn sql_alter_rename_table_replays_columns() {
+    let src = r##"
+CREATE TABLE accounts (
+  id INTEGER PRIMARY KEY,
+  email TEXT NOT NULL
+);
+ALTER TABLE accounts RENAME TO users;
+"##;
+    let nodes = extract_file("migrations/008_rename_table.sql", src);
+    assert_eq!(
+        node_named(&nodes, NodeKind::Column, "accounts.id", "dropped").line,
+        6
+    );
+    assert_eq!(
+        node_named(&nodes, NodeKind::Column, "accounts.email", "dropped").line,
+        6
+    );
+    let id = node_named(&nodes, NodeKind::Column, "users.id", "present");
+    assert_eq!(id.detail, "INTEGER PRIMARY KEY");
+    let email = node_named(&nodes, NodeKind::Column, "users.email", "present");
+    assert_eq!(email.detail, "TEXT NOT NULL");
+    assert_eq!(email.line, 6);
+}
+
+#[test]
+fn sql_alter_rename_unknown_table_emits_table_markers() {
+    let src = r##"
+ALTER TABLE legacy_accounts RENAME TO accounts;
+ALTER TABLE a RENAME TO b; -- seam-ignore
+"##;
+    let nodes = extract_file("migrations/009_rename_unknown.sql", src);
+    let old_marker = node_named(&nodes, NodeKind::Column, "legacy_accounts", "dropped");
+    assert_eq!(old_marker.detail, "table");
+    assert_eq!(old_marker.line, 2);
+    let new_marker = node_named(&nodes, NodeKind::Column, "accounts", "present");
+    assert_eq!(new_marker.detail, "table");
+    assert_absent(&nodes, "a");
+    assert_absent(&nodes, "b");
+}
+
+#[test]
+fn sql_alter_column_type_variants_and_not_null_preservation() {
+    let src = r##"
+CREATE TABLE invoices (
+  id INTEGER PRIMARY KEY,
+  amount NUMERIC(10,2) NOT NULL,
+  note TEXT NOT NULL,
+  label VARCHAR(10)
+);
+ALTER TABLE invoices ALTER COLUMN amount TYPE VARCHAR(64) USING amount::text;
+ALTER TABLE invoices ALTER COLUMN note TYPE TEXT;
+ALTER TABLE invoices ALTER COLUMN label SET DATA TYPE CHAR(8);
+"##;
+    let nodes = extract_file("migrations/010_alter_type.sql", src);
+    let amount_present: Vec<&str> = nodes
+        .iter()
+        .filter(|n| {
+            n.kind == NodeKind::Column && n.name == "invoices.amount" && n.shape == "present"
+        })
+        .map(|n| n.detail.as_str())
+        .collect();
+    assert_eq!(
+        amount_present,
+        vec!["NUMERIC(10,2) NOT NULL", "VARCHAR(64) NOT NULL"]
+    );
+    let note_present: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Column && n.name == "invoices.note" && n.shape == "present")
+        .map(|n| n.detail.as_str())
+        .collect();
+    assert_eq!(note_present, vec!["TEXT NOT NULL", "TEXT NOT NULL"]);
+    let label = node_named(&nodes, NodeKind::Column, "invoices.label", "present");
+    // Last present node for label is the SET DATA TYPE result (nullable column).
+    let label_all: Vec<&str> = nodes
+        .iter()
+        .filter(|n| {
+            n.kind == NodeKind::Column && n.name == "invoices.label" && n.shape == "present"
+        })
+        .map(|n| n.detail.as_str())
+        .collect();
+    assert_eq!(label.detail, "VARCHAR(10)");
+    assert_eq!(label_all, vec!["VARCHAR(10)", "CHAR(8)"]);
+}
+
+#[test]
+fn sql_alter_column_set_and_drop_not_null() {
+    let src = r##"
+CREATE TABLE t (a TEXT, b TEXT NOT NULL);
+ALTER TABLE t ALTER COLUMN a SET NOT NULL;
+ALTER TABLE t ALTER COLUMN a SET NOT NULL;
+ALTER TABLE t ALTER COLUMN b DROP NOT NULL;
+"##;
+    let nodes = extract_file("migrations/011_nullability.sql", src);
+    let a_details: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Column && n.name == "t.a" && n.shape == "present")
+        .map(|n| n.detail.as_str())
+        .collect();
+    assert_eq!(a_details, vec!["TEXT", "TEXT NOT NULL", "TEXT NOT NULL"]);
+    let b_details: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Column && n.name == "t.b" && n.shape == "present")
+        .map(|n| n.detail.as_str())
+        .collect();
+    assert_eq!(b_details, vec!["TEXT NOT NULL", "TEXT"]);
+    let last_b = nodes
+        .iter()
+        .rfind(|n| n.kind == NodeKind::Column && n.name == "t.b" && n.shape == "present")
+        .unwrap();
+    assert_eq!(last_b.line, 5);
+}
+
+#[test]
+fn sql_alter_table_multiple_actions_in_one_statement() {
+    let src = r##"
+CREATE TABLE orders (id INT PRIMARY KEY, legacy TEXT);
+ALTER TABLE orders
+  ADD COLUMN total NUMERIC(10,2) NOT NULL,
+  ADD COLUMN currency CHAR(3) NOT NULL DEFAULT 'USD',
+  DROP COLUMN legacy,
+  ADD CONSTRAINT chk_total CHECK (total >= 0);
+"##;
+    let nodes = extract_file("migrations/012_multi.sql", src);
+    assert_eq!(
+        column_node(&nodes, "orders.total").detail,
+        "NUMERIC(10,2) NOT NULL"
+    );
+    assert_eq!(
+        column_node(&nodes, "orders.currency").detail,
+        "CHAR(3) NOT NULL DEFAULT 'USD'"
+    );
+    let legacy_present: Vec<_> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Column && n.name == "orders.legacy")
+        .collect();
+    assert!(legacy_present.iter().any(|n| n.shape == "present"));
+    assert!(legacy_present.iter().any(|n| n.shape == "dropped"));
+    assert_absent(&nodes, "orders.constraint");
+}
+
+#[test]
+fn sql_drop_table_multiple_and_table_marker() {
+    let src = r##"
+CREATE TABLE a (x INT, y TEXT);
+CREATE TABLE b (z INT);
+DROP TABLE IF EXISTS a, b CASCADE;
+DROP TABLE IF EXISTS ghost;
+"##;
+    let nodes = extract_file("migrations/013_drop_tables.sql", src);
+    for col in ["a.x", "a.y", "b.z"] {
+        let dropped = node_named(&nodes, NodeKind::Column, col, "dropped");
+        assert_eq!(dropped.line, 4);
+    }
+    let ghost = node_named(&nodes, NodeKind::Column, "ghost", "dropped");
+    assert_eq!(ghost.detail, "table");
+    assert_eq!(ghost.line, 5);
+}
+
+#[test]
+fn sql_drop_table_seam_ignore_suppresses_emission() {
+    let src = r##"
+CREATE TABLE c (x INT);
+DROP TABLE c; -- seam-ignore
+DROP TABLE IF EXISTS d; -- seam-ignore
+"##;
+    let nodes = extract_file("migrations/014_drop_ignore.sql", src);
+    assert_eq!(column_node(&nodes, "c.x").shape, "present");
+    assert!(!nodes
+        .iter()
+        .any(|n| n.name == "c.x" && n.shape == "dropped"));
+    assert_absent(&nodes, "d");
+}
+
+#[test]
+fn sql_create_table_inline_comments_and_fake_columns() {
+    let src = r##"
+CREATE TABLE users (
+  id INTEGER PRIMARY KEY, -- primary identifier
+  /* inline block */ email TEXT NOT NULL, -- contact
+  -- fake_column SHOULD_NOT_APPEAR TEXT,
+  name TEXT /* trailing comment */ NOT NULL
+);
+"##;
+    let nodes = extract_file("migrations/015_comments.sql", src);
+    let cols: Vec<_> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Column)
+        .collect();
+    assert_eq!(cols.len(), 3, "cols: {cols:?}");
+    let id = column_node(&nodes, "users.id");
+    assert_eq!(id.detail, "INTEGER PRIMARY KEY");
+    assert_eq!(id.line, 3);
+    let email = column_node(&nodes, "users.email");
+    assert_eq!(email.detail, "TEXT NOT NULL");
+    assert_eq!(email.line, 4);
+    let name = column_node(&nodes, "users.name");
+    assert_eq!(name.detail, "TEXT NOT NULL");
+    assert_eq!(name.line, 6);
+    assert_absent(&nodes, "users.fake_column");
+}
+
+#[test]
+fn sql_create_table_composite_keys_and_constraints_skipped() {
+    let src = r##"
+CREATE TABLE memberships (
+  user_id INTEGER NOT NULL,
+  org_id INTEGER NOT NULL,
+  role VARCHAR(32) NOT NULL,
+  email TEXT,
+  PRIMARY KEY (user_id, org_id),
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+  CONSTRAINT role_check CHECK (role IN ('admin', 'member')),
+  UNIQUE (email),
+  KEY idx_role (role)
+);
+"##;
+    let nodes = extract_file("migrations/016_constraints.sql", src);
+    let cols: Vec<(&str, &str)> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Column)
+        .map(|n| (n.name.as_str(), n.detail.as_str()))
+        .collect();
+    assert_eq!(
+        cols,
+        vec![
+            ("memberships.user_id", "INTEGER NOT NULL"),
+            ("memberships.org_id", "INTEGER NOT NULL"),
+            ("memberships.role", "VARCHAR(32) NOT NULL"),
+            ("memberships.email", "TEXT"),
+        ]
+    );
+}
+
+#[test]
+fn sql_create_table_quoted_identifiers_and_schemas() {
+    let src = r##"
+CREATE TABLE IF NOT EXISTS "public"."Users" (
+  "UserId" INTEGER PRIMARY KEY,
+  "EmailAddress" TEXT NOT NULL
+);
+CREATE TABLE `shop`.`orders` (
+  `OrderId` BIGINT NOT NULL,
+  `Total` DECIMAL(12, 2) NOT NULL
+);
+CREATE TABLE [analytics].[events] (
+  [EventId] BIGINT NOT NULL,
+  [Kind] TEXT
+);
+"##;
+    let nodes = extract_file("migrations/017_quoted.sql", src);
+    assert_eq!(
+        column_node(&nodes, "users.userid").detail,
+        "INTEGER PRIMARY KEY"
+    );
+    assert_eq!(
+        column_node(&nodes, "users.emailaddress").detail,
+        "TEXT NOT NULL"
+    );
+    assert_eq!(
+        column_node(&nodes, "orders.orderid").detail,
+        "BIGINT NOT NULL"
+    );
+    assert_eq!(
+        column_node(&nodes, "orders.total").detail,
+        "DECIMAL(12, 2) NOT NULL"
+    );
+    assert_eq!(
+        column_node(&nodes, "events.eventid").detail,
+        "BIGINT NOT NULL"
+    );
+    assert_eq!(column_node(&nodes, "events.kind").detail, "TEXT");
+}
+
+#[test]
+fn sql_create_table_multiline_types_canonical_mapping() {
+    use seam_core::ir::CanonicalType;
+    let src = r##"
+CREATE TABLE metrics (
+  id BIGSERIAL PRIMARY KEY,
+  created_at TIMESTAMP WITH TIME ZONE NOT NULL,
+  ratio DOUBLE PRECISION,
+  payload JSONB,
+  tags TEXT[] NOT NULL,
+  active BOOLEAN NOT NULL DEFAULT true,
+  amount NUMERIC(10, 2) NOT NULL
+);
+"##;
+    let nodes = extract_file("migrations/018_types.sql", src);
+    let created = column_node(&nodes, "metrics.created_at");
+    assert_eq!(created.detail, "TIMESTAMP WITH TIME ZONE NOT NULL");
+    assert_eq!(
+        CanonicalType::from_sql(&created.detail),
+        CanonicalType::String
+    );
+    let ratio = column_node(&nodes, "metrics.ratio");
+    assert_eq!(ratio.detail, "DOUBLE PRECISION");
+    assert_eq!(
+        CanonicalType::from_sql(&ratio.detail),
+        CanonicalType::Number
+    );
+    let payload = column_node(&nodes, "metrics.payload");
+    assert_eq!(payload.detail, "JSONB");
+    assert_eq!(
+        CanonicalType::from_sql(&payload.detail),
+        CanonicalType::Object
+    );
+    let tags = column_node(&nodes, "metrics.tags");
+    assert_eq!(tags.detail, "TEXT[] NOT NULL");
+    assert_eq!(CanonicalType::from_sql(&tags.detail), CanonicalType::Array);
+    let active = column_node(&nodes, "metrics.active");
+    assert_eq!(active.detail, "BOOLEAN NOT NULL DEFAULT true");
+    assert_eq!(
+        CanonicalType::from_sql(&active.detail),
+        CanonicalType::Boolean
+    );
+    let amount = column_node(&nodes, "metrics.amount");
+    assert_eq!(amount.detail, "NUMERIC(10, 2) NOT NULL");
+    assert_eq!(
+        CanonicalType::from_sql(&amount.detail),
+        CanonicalType::Number
+    );
+}
+
+#[test]
+fn sql_create_table_seam_ignore_standalone_inline_multiline() {
+    let src = r##"
+CREATE TABLE users (
+  id INTEGER PRIMARY KEY,
+  -- seam-ignore
+  password_hash TEXT,
+  secret TEXT, -- seam-ignore
+  /* seam-ignore */
+  salt TEXT,
+  audit JSONB -- seam-ignore
+    DEFAULT '{}'::jsonb,
+  email TEXT NOT NULL
+);
+"##;
+    let nodes = extract_file("migrations/019_ignore.sql", src);
+    assert_eq!(column_node(&nodes, "users.id").line, 3);
+    let email = column_node(&nodes, "users.email");
+    assert_eq!(email.line, 11);
+    assert_absent(&nodes, "users.password_hash");
+    assert_absent(&nodes, "users.secret");
+    assert_absent(&nodes, "users.salt");
+    assert_absent(&nodes, "users.audit");
+}
+
+#[test]
+fn sql_mysql_modify_and_change_column() {
+    let src = r##"
+CREATE TABLE products (id INT PRIMARY KEY, name VARCHAR(50), old_sku VARCHAR(20));
+ALTER TABLE products MODIFY COLUMN name VARCHAR(255) NOT NULL;
+ALTER TABLE products CHANGE COLUMN old_sku sku VARCHAR(32) NOT NULL;
+"##;
+    let nodes = extract_file("migrations/020_mysql.sql", src);
+    let name_details: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Column && n.name == "products.name" && n.shape == "present")
+        .map(|n| n.detail.as_str())
+        .collect();
+    assert_eq!(name_details, vec!["VARCHAR(50)", "VARCHAR(255) NOT NULL"]);
+    assert_eq!(
+        node_named(&nodes, NodeKind::Column, "products.old_sku", "dropped").line,
+        4
+    );
+    let sku = node_named(&nodes, NodeKind::Column, "products.sku", "present");
+    assert_eq!(sku.detail, "VARCHAR(32) NOT NULL");
+    assert_eq!(sku.line, 4);
+}
+
+#[test]
+fn sql_alter_table_only_and_schema_qualified() {
+    let src = r##"
+CREATE TABLE public.users (id INTEGER);
+ALTER TABLE ONLY public.users ADD COLUMN email TEXT NOT NULL;
+ALTER TABLE public.users DROP COLUMN IF EXISTS legacy;
+"##;
+    let nodes = extract_file("migrations/021_schema.sql", src);
+    let email = column_node(&nodes, "users.email");
+    assert_eq!(email.shape, "present");
+    assert_eq!(email.detail, "TEXT NOT NULL");
+    assert_eq!(email.line, 3);
+    let legacy = node_named(&nodes, NodeKind::Column, "users.legacy", "dropped");
+    assert_eq!(legacy.line, 4);
+}
+
+#[test]
+fn sql_dollar_quoted_function_body_does_not_swallow_ddl() {
+    let src = r##"
+CREATE TABLE before_t (id INTEGER);
+CREATE FUNCTION notify_change() RETURNS trigger AS $$
+BEGIN
+  PERFORM 1;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+CREATE TABLE after_t (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL
+);
+"##;
+    let nodes = extract_file("migrations/022_dollar.sql", src);
+    assert_eq!(column_node(&nodes, "before_t.id").detail, "INTEGER");
+    assert_eq!(
+        column_node(&nodes, "after_t.id").detail,
+        "INTEGER PRIMARY KEY"
+    );
+    let name = column_node(&nodes, "after_t.name");
+    assert_eq!(name.detail, "TEXT NOT NULL");
+    assert_eq!(name.line, 11);
+}
+
+#[test]
+fn sql_case_insensitive_ddl_keywords() {
+    let src = r##"
+create table if not exists items (
+  id integer primary key,
+  label text not null
+);
+alter table items add column if not exists price numeric(8, 2) not null;
+alter table items rename column label to title;
+alter table items alter column price set not null;
+alter table items drop column if exists never_there;
+"##;
+    let nodes = extract_file("migrations/023_case.sql", src);
+    assert_eq!(
+        column_node(&nodes, "items.price").detail,
+        "numeric(8, 2) not null"
+    );
+    assert_eq!(
+        node_named(&nodes, NodeKind::Column, "items.title", "present").detail,
+        "text not null"
+    );
+    assert_eq!(
+        node_named(&nodes, NodeKind::Column, "items.never_there", "dropped").line,
+        9
+    );
+    let price_details: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Column && n.name == "items.price" && n.shape == "present")
+        .map(|n| n.detail.as_str())
+        .collect();
+    assert_eq!(
+        price_details,
+        vec!["numeric(8, 2) not null", "numeric(8, 2) not null"]
+    );
+}
+
+#[test]
+fn sql_create_table_like_and_as_select_ignored() {
+    let src = r##"
+CREATE TABLE users_copy (LIKE users INCLUDING ALL);
+CREATE TABLE report AS SELECT id, name FROM users;
+CREATE TABLE snapshot AS (SELECT id FROM users);
+CREATE TABLE normal (id INTEGER);
+"##;
+    let nodes = extract_file("migrations/024_non_column.sql", src);
+    let cols: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Column)
+        .map(|n| n.name.as_str())
+        .collect();
+    assert_eq!(cols, vec!["normal.id"]);
+}
+
+#[test]
+fn sql_migration_replay_rename_add_drop_against_queries() {
+    use seam_core::diff;
+    use seam_core::ir::MismatchKind;
+
+    let ddl = r##"
+CREATE TABLE users (
+  id INTEGER PRIMARY KEY,
+  name TEXT,
+  email TEXT
+);
+ALTER TABLE users RENAME COLUMN name TO full_name;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS status TEXT NOT NULL;
+ALTER TABLE users DROP COLUMN IF EXISTS email;
+"##;
+    let mut nodes = extract_file("migrations/025_users.sql", ddl);
+    let query = "SELECT id, name, email, status, full_name FROM users;\n";
+    nodes.extend(extract_file("app/queries/users.sql", query));
+
+    assert_eq!(
+        node_named(&nodes, NodeKind::Column, "users.full_name", "present").detail,
+        "TEXT"
+    );
+    assert_eq!(
+        node_named(&nodes, NodeKind::Column, "users.status", "present").detail,
+        "TEXT NOT NULL"
+    );
+
+    let mismatches = diff::verify(&nodes);
+    let drift: Vec<&str> = mismatches
+        .iter()
+        .filter(|m| m.kind == MismatchKind::SchemaColumnDrift)
+        .map(|m| m.message.as_str())
+        .collect();
+    assert_eq!(drift.len(), 2, "drift: {drift:?}, all: {mismatches:?}");
+    assert!(drift.iter().any(|m| m.contains("users.name")));
+    assert!(drift.iter().any(|m| m.contains("users.email")));
+    assert!(!drift.iter().any(|m| m.contains("users.full_name")));
+    assert!(!drift.iter().any(|m| m.contains("users.status")));
+    assert!(!drift.iter().any(|m| m.contains("users.id")));
+}
+
+#[test]
+fn sql_standalone_alter_type_and_drop_not_null_best_effort() {
+    let src = r##"
+ALTER TABLE users ALTER COLUMN email TYPE VARCHAR(320) USING email::varchar;
+ALTER TABLE users ALTER COLUMN nickname DROP NOT NULL;
+"##;
+    let nodes = extract_file("migrations/026_standalone_alter.sql", src);
+    let email = column_node(&nodes, "users.email");
+    assert_eq!(email.detail, "VARCHAR(320)");
+    assert_eq!(email.line, 2);
+    let nickname = column_node(&nodes, "users.nickname");
+    assert_eq!(nickname.detail, "");
+}
+
+#[test]
+fn sql_quoted_strings_with_semicolons_and_comment_markers() {
+    let src = r##"
+CREATE TABLE notes (
+  id INT,
+  body TEXT DEFAULT 'semi; -- not a comment /* nope */'
+);
+INSERT INTO notes (body) VALUES ('a;b');
+ALTER TABLE notes ADD COLUMN pinned BOOLEAN DEFAULT false;
+"##;
+    let nodes = extract_file("migrations/027_strings.sql", src);
+    let body = column_node(&nodes, "notes.body");
+    assert_eq!(
+        body.detail,
+        "TEXT DEFAULT 'semi; -- not a comment /* nope */'"
+    );
+    let pinned = column_node(&nodes, "notes.pinned");
+    assert_eq!(pinned.shape, "present");
+    assert_eq!(pinned.detail, "BOOLEAN DEFAULT false");
+    assert_eq!(pinned.line, 7);
+}
+
+#[test]
+fn sql_malformed_and_truncated_ddl_never_panics() {
+    let samples = [
+        "",
+        ";",
+        ";;;",
+        "CREATE",
+        "CREATE TABLE;",
+        "CREATE TABLE t (",
+        "CREATE TABLE t (id INT",
+        "CREATE TABLE t (id INT,",
+        "CREATE TABLE t ();",
+        "CREATE TABLE IF NOT EXISTS;",
+        "ALTER TABLE;",
+        "ALTER TABLE t;",
+        "ALTER TABLE t ADD;",
+        "ALTER TABLE t ADD COLUMN;",
+        "ALTER TABLE t DROP;",
+        "ALTER TABLE t DROP COLUMN IF;",
+        "ALTER TABLE t RENAME;",
+        "ALTER TABLE t RENAME COLUMN a TO;",
+        "ALTER TABLE t RENAME TO;",
+        "ALTER TABLE t ALTER;",
+        "ALTER TABLE t ALTER COLUMN a;",
+        "ALTER TABLE t ALTER COLUMN a TYPE;",
+        "ALTER TABLE t ALTER COLUMN a SET;",
+        "ALTER TABLE t ALTER COLUMN a DROP;",
+        "ALTER TABLE t MODIFY;",
+        "ALTER TABLE t CHANGE COLUMN a;",
+        "DROP TABLE;",
+        "DROP TABLE IF EXISTS;",
+        "CREATE TYPE;",
+        "CREATE TYPE e;",
+        "CREATE TYPE e AS;",
+        "CREATE TYPE e AS ENUM;",
+        "CREATE TYPE e AS ENUM ();",
+        "CREATE TYPE e AS ENUM ('a', 1, 'b',);",
+        "CREATE TABLE t (id INT); /* unterminated comment",
+        "CREATE TABLE t (id INT); -- trailing comment",
+        "CREATE TABLE t (id INT); $$ unterminated dollar",
+        "CREATE TABLE \"tábl\" (\"côl\" TEXT);",
+        "CREATE TABLE t (id INT); \u{0}",
+        "ALTER TABLE t ADD COLUMN c INT;)",
+    ];
+    for input in samples {
+        let nodes = extract_file("migrations/broken.sql", input);
+        assert!(
+            nodes.iter().all(|n| matches!(
+                n.kind,
+                NodeKind::Column | NodeKind::SqlRef | NodeKind::JsonField
+            )),
+            "unexpected node kinds for input: {input:?}"
+        );
+    }
+
+    let deep = format!("CREATE TABLE deep ({});", "c INT, ".repeat(500));
+    let nodes = extract_file("migrations/deep.sql", &deep);
+    assert!(nodes.iter().any(|n| n.name == "deep.c"));
+    let many_parens = format!("CREATE TABLE p (x {}{}", "(".repeat(100), ")");
+    let _ = extract_file("migrations/parens.sql", &many_parens);
+    let unicode = extract_file(
+        "migrations/unicode.sql",
+        "CREATE TABLE \"tábl\" (\"côl\" TEXT);",
+    );
+    assert!(unicode
+        .iter()
+        .any(|n| n.kind == NodeKind::Column && n.name == "tábl.côl"));
+}
