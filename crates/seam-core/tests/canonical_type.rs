@@ -350,3 +350,92 @@ fn sql_alter_table_drop_column_drift_detection() {
         );
     }
 }
+
+#[test]
+fn openapi_details_normalize_to_canonical_types() {
+    use seam_core::extract::extract_file;
+    use seam_core::ir::NodeKind;
+
+    let spec = r##"
+{
+  "openapi": "3.0.0",
+  "components": {
+    "schemas": {
+      "Address": {
+        "type": "object",
+        "properties": { "city": { "type": "string" } }
+      },
+      "User": {
+        "type": "object",
+        "required": ["id", "uuid", "createdAt"],
+        "properties": {
+          "id": { "type": "integer", "format": "int64" },
+          "uuid": { "type": "string", "format": "uuid" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "nickname": { "type": "string" },
+          "address": { "$ref": "#/components/schemas/Address" },
+          "tags": { "type": "array", "items": { "type": "string" } },
+          "metadata": { "type": "object", "properties": { "source": { "type": "string" } } },
+          "active": { "type": "boolean" }
+        }
+      }
+    }
+  }
+}
+"##;
+    let nodes = extract_file("openapi.json", spec);
+    let detail = |name: &str| -> &str {
+        &nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::JsonField && n.name == name)
+            .unwrap_or_else(|| panic!("missing {name}"))
+            .detail
+    };
+
+    let canonical = |name: &str| CanonicalType::from_lang("openapi", detail(name));
+    assert_eq!(canonical("User.id"), CanonicalType::Number);
+    assert_eq!(canonical("User.uuid"), CanonicalType::String);
+    assert_eq!(canonical("User.createdAt"), CanonicalType::String);
+    assert_eq!(canonical("User.nickname"), CanonicalType::String); // optional -> " | null"
+    assert_eq!(canonical("User.active"), CanonicalType::Boolean);
+    assert_eq!(canonical("User.tags"), CanonicalType::Array);
+    assert_eq!(canonical("User.metadata"), CanonicalType::Object);
+    // A `$ref` to another schema stays a named type (cross-schema reference),
+    // which the canonicalizer deliberately reports as Unknown.
+    assert_eq!(canonical("User.address"), CanonicalType::Unknown);
+}
+
+#[test]
+fn graphql_details_normalize_to_canonical_types() {
+    use seam_core::extract::extract_file;
+    use seam_core::ir::NodeKind;
+
+    let schema = r#"
+type User {
+  id: ID!
+  name: String
+  age: Int
+  score: Float!
+  active: Boolean!
+  tags: [String!]!
+  address: Address
+}
+"#;
+    let nodes = extract_file("schema.graphql", schema);
+    let detail = |name: &str| -> &str {
+        &nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::JsonField && n.name == name)
+            .unwrap_or_else(|| panic!("missing {name}"))
+            .detail
+    };
+
+    let canonical = |name: &str| CanonicalType::from_lang("graphql", detail(name));
+    assert_eq!(canonical("User.id"), CanonicalType::String);
+    assert_eq!(canonical("User.name"), CanonicalType::String);
+    assert_eq!(canonical("User.age"), CanonicalType::Number);
+    assert_eq!(canonical("User.score"), CanonicalType::Number);
+    assert_eq!(canonical("User.active"), CanonicalType::Boolean);
+    assert_eq!(canonical("User.tags"), CanonicalType::Array);
+    assert_eq!(canonical("User.address"), CanonicalType::Unknown);
+}

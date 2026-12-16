@@ -1489,3 +1489,2110 @@ export interface Product {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// GraphQL SDL extractor
+// ---------------------------------------------------------------------------
+
+fn graphql_field<'a>(
+    nodes: &'a [seam_core::ir::ContractNode],
+    name: &str,
+) -> &'a seam_core::ir::ContractNode {
+    nodes
+        .iter()
+        .find(|n| n.kind == NodeKind::JsonField && n.name == name)
+        .unwrap_or_else(|| {
+            panic!(
+                "missing GraphQL node `{name}`; got: {:?}",
+                nodes.iter().map(|n| &n.name).collect::<Vec<_>>()
+            )
+        })
+}
+
+#[test]
+fn graphql_type_fields_and_scalar_mapping() {
+    let src = r##"
+"""An order."""
+type Order {
+  id: ID!
+  total: Float
+  count: Int!
+  active: Boolean
+  note: String
+}
+"##;
+    let nodes = extract_file("schema/orders.graphql", src);
+    assert_eq!(graphql_field(&nodes, "Order").shape, "type");
+    assert_eq!(graphql_field(&nodes, "Order.id").detail, "string");
+    assert_eq!(graphql_field(&nodes, "Order.total").detail, "number");
+    assert_eq!(graphql_field(&nodes, "Order.count").detail, "number");
+    assert_eq!(graphql_field(&nodes, "Order.active").detail, "boolean");
+    assert_eq!(graphql_field(&nodes, "Order.note").detail, "string");
+    assert!(nodes.iter().all(|n| n.lang == "graphql"));
+}
+
+#[test]
+fn graphql_non_null_and_list_modifiers() {
+    let src = r##"
+type Cart {
+  tags: [String!]!
+  matrix: [[Int!]!]!
+  items: [Item!]!
+  maybeItems: [Item]
+}
+"##;
+    let nodes = extract_file("cart.graphql", src);
+    assert_eq!(graphql_field(&nodes, "Cart.tags").detail, "unknown[]");
+    assert_eq!(graphql_field(&nodes, "Cart.matrix").detail, "unknown[]");
+    assert_eq!(graphql_field(&nodes, "Cart.items").detail, "unknown[]");
+    assert_eq!(graphql_field(&nodes, "Cart.maybeItems").detail, "unknown[]");
+}
+
+#[test]
+fn graphql_input_type_fields() {
+    let src = r##"
+input CreateOrderInput {
+  customerId: ID!
+  lines: [LineInput!]!
+  coupon: String
+}
+"##;
+    let nodes = extract_file("inputs.graphql", src);
+    assert_eq!(graphql_field(&nodes, "CreateOrderInput").shape, "input");
+    assert_eq!(
+        graphql_field(&nodes, "CreateOrderInput.customerId").detail,
+        "string"
+    );
+    assert_eq!(
+        graphql_field(&nodes, "CreateOrderInput.lines").detail,
+        "unknown[]"
+    );
+    assert_eq!(
+        graphql_field(&nodes, "CreateOrderInput.coupon").detail,
+        "string"
+    );
+}
+
+#[test]
+fn graphql_enum_values_and_directives() {
+    let src = r##"
+enum OrderStatus {
+  PENDING
+  PAID @deprecated(reason: "use CAPTURED")
+  CAPTURED
+}
+"##;
+    let nodes = extract_file("enums.graphql", src);
+    let status = graphql_field(&nodes, "OrderStatus");
+    assert_eq!(status.shape, "enum");
+    assert_eq!(status.detail, "PENDING|PAID|CAPTURED");
+    assert_eq!(
+        graphql_field(&nodes, "OrderStatus.PAID").detail,
+        "enum_value"
+    );
+    assert!(
+        !nodes.iter().any(|n| n.name.contains("reason")),
+        "directive arguments must not become enum values: {:?}",
+        nodes.iter().map(|n| &n.name).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn graphql_scalar_definitions_and_custom_types() {
+    let src = r##"
+scalar DateTime
+scalar JSON
+scalar Upload
+
+type Event {
+  at: DateTime!
+  payload: JSON
+  upload: Upload
+  status: OrderStatus
+}
+"##;
+    let nodes = extract_file("scalars.graphql", src);
+    assert_eq!(graphql_field(&nodes, "DateTime").shape, "scalar");
+    assert_eq!(graphql_field(&nodes, "DateTime").detail, "string");
+    assert_eq!(graphql_field(&nodes, "JSON").detail, "object");
+    assert_eq!(graphql_field(&nodes, "Upload").detail, "Upload");
+    assert_eq!(graphql_field(&nodes, "Event.at").detail, "string");
+    assert_eq!(graphql_field(&nodes, "Event.payload").detail, "object");
+    assert_eq!(graphql_field(&nodes, "Event.upload").detail, "Upload");
+    assert_eq!(graphql_field(&nodes, "Event.status").detail, "OrderStatus");
+}
+
+#[test]
+fn graphql_interface_and_union_definitions() {
+    let src = r##"
+interface Node {
+  id: ID!
+}
+
+type User implements Node {
+  id: ID!
+  name: String
+}
+
+union SearchResult = User | Order
+"##;
+    let nodes = extract_file("abstract.graphql", src);
+    assert_eq!(graphql_field(&nodes, "Node").shape, "interface");
+    assert_eq!(graphql_field(&nodes, "Node.id").detail, "string");
+    assert_eq!(graphql_field(&nodes, "User").shape, "type");
+    assert_eq!(graphql_field(&nodes, "SearchResult").shape, "union");
+    assert_eq!(graphql_field(&nodes, "SearchResult").detail, "User|Order");
+}
+
+#[test]
+fn graphql_descriptions_and_field_arguments_do_not_leak() {
+    let src = r##"
+"""
+A user.
+"""
+type User @key(fields: "id") {
+  "the id"
+  id: ID! @external
+  name: String @deprecated(reason: "old")
+  friends(first: Int = 10, after: String): [User!]!
+}
+"##;
+    let nodes = extract_file("described.graphql", src);
+    let names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+    assert!(names.contains(&"User.id"), "names: {names:?}");
+    assert!(names.contains(&"User.name"), "names: {names:?}");
+    assert!(names.contains(&"User.friends"), "names: {names:?}");
+    for leaked in ["the id", "fields", "reason", "first", "after"] {
+        assert!(
+            !nodes.iter().any(|n| n.name.contains(leaked)),
+            "`{leaked}` leaked into nodes: {names:?}"
+        );
+    }
+}
+
+#[test]
+fn graphql_comments_are_ignored() {
+    let src = r##"
+# type Fake { id: String }
+# input NotReal { value: Int }
+type Real {
+  # password: String
+  id: ID!
+}
+"##;
+    let nodes = extract_file("comments.graphql", src);
+    assert!(nodes.iter().all(|n| !n.name.contains("Fake")));
+    assert!(nodes.iter().all(|n| !n.name.contains("NotReal")));
+    assert!(nodes.iter().all(|n| !n.name.contains("password")));
+    assert_eq!(graphql_field(&nodes, "Real.id").detail, "string");
+}
+
+#[test]
+fn graphql_gql_extension_is_dispatched() {
+    let nodes = extract_file("schema.gql", "type Ping { ok: Boolean! }\n");
+    assert_eq!(graphql_field(&nodes, "Ping.ok").detail, "boolean");
+}
+
+#[test]
+fn graphql_field_default_values_are_skipped() {
+    let src = r##"
+type Query {
+  orders(first: Int = 10, filter: FilterInput = { status: PAID }): [Order!]!
+  order(id: ID!): Order
+}
+"##;
+    let nodes = extract_file("query.graphql", src);
+    assert_eq!(graphql_field(&nodes, "Query.orders").detail, "unknown[]");
+    assert_eq!(graphql_field(&nodes, "Query.order").detail, "Order");
+    for leaked in ["first", "filter", "status"] {
+        assert!(
+            !nodes.iter().any(|n| n.name == format!("Query.{leaked}")),
+            "default/argument `{leaked}` leaked into fields"
+        );
+    }
+}
+
+#[test]
+fn graphql_extend_type_adds_fields() {
+    let src = r##"
+type User {
+  id: ID!
+}
+
+extend type User {
+  email: String
+  roles: [String!]!
+}
+"##;
+    let nodes = extract_file("extend.graphql", src);
+    assert_eq!(graphql_field(&nodes, "User.id").detail, "string");
+    assert_eq!(graphql_field(&nodes, "User.email").detail, "string");
+    assert_eq!(graphql_field(&nodes, "User.roles").detail, "unknown[]");
+}
+
+#[test]
+fn graphql_multiple_definitions_and_underscores() {
+    let src = r##"
+type user_profile {
+  user_id: ID!
+  display_name: String
+}
+
+type audit_log {
+  event_type: String!
+  created_at: DateTime!
+}
+"##;
+    let nodes = extract_file("multi.graphql", src);
+    assert_eq!(
+        graphql_field(&nodes, "user_profile.user_id").detail,
+        "string"
+    );
+    assert_eq!(
+        graphql_field(&nodes, "user_profile.display_name").detail,
+        "string"
+    );
+    assert_eq!(
+        graphql_field(&nodes, "audit_log.event_type").detail,
+        "string"
+    );
+    assert_eq!(
+        graphql_field(&nodes, "audit_log.created_at").detail,
+        "string"
+    );
+}
+
+#[test]
+fn graphql_seam_ignore_suppresses_private_fields() {
+    let src = r##"
+type User {
+  id: ID!
+  password_hash: String # seam-ignore
+  # seam-ignore
+  token: String
+  email: String
+}
+"##;
+    let nodes = extract_file("private.graphql", src);
+    assert!(nodes.iter().any(|n| n.name == "User.id"));
+    assert!(nodes.iter().any(|n| n.name == "User.email"));
+    assert!(
+        !nodes.iter().any(|n| n.name == "User.password_hash"),
+        "inline seam-ignore must suppress the field"
+    );
+    assert!(
+        !nodes.iter().any(|n| n.name == "User.token"),
+        "standalone seam-ignore must suppress the next line"
+    );
+}
+
+#[test]
+fn graphql_empty_and_malformed_input_does_not_panic() {
+    assert!(extract_file("empty.graphql", "").is_empty());
+    let nodes = extract_file("broken.graphql", "type { id: } input");
+    assert!(nodes.iter().all(|n| n.kind == NodeKind::JsonField));
+}
+
+#[test]
+fn graphql_union_and_enum_in_one_schema() {
+    let src = r##"
+enum Role { ADMIN USER }
+union Actor = User | Admin
+type Account {
+  role: Role!
+  owner: Actor
+}
+"##;
+    let nodes = extract_file("combined.graphql", src);
+    assert_eq!(graphql_field(&nodes, "Role").detail, "ADMIN|USER");
+    assert_eq!(graphql_field(&nodes, "Actor").detail, "User|Admin");
+    assert_eq!(graphql_field(&nodes, "Account.role").detail, "Role");
+    assert_eq!(graphql_field(&nodes, "Account.owner").detail, "Actor");
+}
+
+// ---------------------------------------------------------------------------
+// OpenAPI 3.x / Swagger 2.0 extractor
+// ---------------------------------------------------------------------------
+
+fn openapi_field<'a>(
+    nodes: &'a [seam_core::ir::ContractNode],
+    name: &str,
+) -> &'a seam_core::ir::ContractNode {
+    nodes
+        .iter()
+        .find(|n| n.kind == NodeKind::JsonField && n.name == name)
+        .unwrap_or_else(|| {
+            panic!(
+                "missing OpenAPI node `{name}`; got: {:?}",
+                nodes.iter().map(|n| &n.name).collect::<Vec<_>>()
+            )
+        })
+}
+
+#[test]
+fn openapi_json_components_schemas_and_required_fields() {
+    let src = r##"
+{
+  "openapi": "3.0.3",
+  "components": {
+    "schemas": {
+      "User": {
+        "type": "object",
+        "required": ["id", "email"],
+        "properties": {
+          "id": { "type": "integer", "format": "int64" },
+          "email": { "type": "string", "format": "email" },
+          "nickname": { "type": "string" }
+        }
+      }
+    }
+  }
+}
+"##;
+    let nodes = extract_file("openapi.json", src);
+    assert_eq!(openapi_field(&nodes, "User").shape, "schema");
+    assert_eq!(openapi_field(&nodes, "User.id").detail, "number");
+    assert_eq!(openapi_field(&nodes, "User.email").detail, "string");
+    assert_eq!(
+        openapi_field(&nodes, "User.nickname").detail,
+        "string | null",
+        "fields outside the required array are optional"
+    );
+}
+
+#[test]
+fn openapi_json_refs_and_formats() {
+    let src = r##"
+{
+  "openapi": "3.0.0",
+  "components": {
+    "schemas": {
+      "Address": { "type": "object", "properties": { "city": { "type": "string" } } },
+      "Profile": {
+        "type": "object",
+        "required": ["address", "createdAt", "uuid"],
+        "properties": {
+          "address": { "$ref": "#/components/schemas/Address" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "uuid": { "type": "string", "format": "uuid" },
+          "big": { "type": "string", "format": "int64" }
+        }
+      }
+    }
+  }
+}
+"##;
+    let nodes = extract_file("openapi.json", src);
+    assert_eq!(openapi_field(&nodes, "Profile.address").detail, "Address");
+    assert_eq!(openapi_field(&nodes, "Profile.createdAt").detail, "string");
+    assert_eq!(openapi_field(&nodes, "Profile.uuid").detail, "string");
+    assert_eq!(openapi_field(&nodes, "Profile.big").detail, "number | null");
+}
+
+#[test]
+fn openapi_json_optional_and_nullable_fields() {
+    let src = r##"
+{
+  "openapi": "3.0.0",
+  "components": {
+    "schemas": {
+      "Order": {
+        "type": "object",
+        "required": ["id"],
+        "properties": {
+          "id": { "type": "string" },
+          "note": { "type": "string" },
+          "coupon": { "type": "string", "nullable": true }
+        }
+      }
+    }
+  }
+}
+"##;
+    let nodes = extract_file("openapi.json", src);
+    assert_eq!(openapi_field(&nodes, "Order.id").detail, "string");
+    assert_eq!(openapi_field(&nodes, "Order.note").detail, "string | null");
+    assert_eq!(
+        openapi_field(&nodes, "Order.coupon").detail,
+        "string | null"
+    );
+}
+
+#[test]
+fn openapi_json_arrays_and_nested_objects() {
+    let src = r##"
+{
+  "openapi": "3.0.0",
+  "components": {
+    "schemas": {
+      "Cart": {
+        "type": "object",
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/Item" } },
+          "meta": { "type": "object", "properties": { "source": { "type": "string" } } }
+        }
+      }
+    }
+  }
+}
+"##;
+    let nodes = extract_file("openapi.json", src);
+    assert_eq!(
+        openapi_field(&nodes, "Cart.items").detail,
+        "unknown[] | null"
+    );
+    assert_eq!(openapi_field(&nodes, "Cart.meta").detail, "object | null");
+}
+
+#[test]
+fn swagger_json_definitions_are_extracted() {
+    let src = r##"
+{
+  "swagger": "2.0",
+  "definitions": {
+    "Pet": {
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string" },
+        "age": { "type": "integer", "format": "int32" }
+      }
+    }
+  }
+}
+"##;
+    let nodes = extract_file("swagger.json", src);
+    assert_eq!(openapi_field(&nodes, "Pet").shape, "schema");
+    assert_eq!(openapi_field(&nodes, "Pet.name").detail, "string");
+    assert_eq!(openapi_field(&nodes, "Pet.age").detail, "number | null");
+}
+
+#[test]
+fn openapi_yaml_components_schemas() {
+    let src = r##"
+openapi: 3.0.3
+info:
+  title: Shop
+  version: "1.0"
+components:
+  schemas:
+    User:
+      type: object
+      required:
+        - id
+        - email
+      properties:
+        id:
+          type: integer
+          format: int64
+        email:
+          type: string
+          format: email
+        nickname:
+          type: string
+"##;
+    let nodes = extract_file("openapi.yaml", src);
+    assert_eq!(openapi_field(&nodes, "User.id").detail, "number");
+    assert_eq!(openapi_field(&nodes, "User.email").detail, "string");
+    assert_eq!(
+        openapi_field(&nodes, "User.nickname").detail,
+        "string | null"
+    );
+}
+
+#[test]
+fn swagger_yaml_definitions_with_block_required() {
+    let src = r##"
+swagger: "2.0"
+definitions:
+  Pet:
+    type: object
+    required:
+      - name
+      - id
+    properties:
+      id:
+        type: integer
+      name:
+        type: string
+      tag:
+        type: string
+"##;
+    let nodes = extract_file("swagger.yml", src);
+    assert_eq!(openapi_field(&nodes, "Pet.id").detail, "number");
+    assert_eq!(openapi_field(&nodes, "Pet.name").detail, "string");
+    assert_eq!(openapi_field(&nodes, "Pet.tag").detail, "string | null");
+}
+
+#[test]
+fn openapi_yaml_flow_style_collections() {
+    let src = r##"
+openapi: 3.0.0
+components:
+  schemas:
+    User:
+      type: object
+      required: [id, email]
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string }
+        roles:
+          type: array
+          items: { type: string }
+"##;
+    let nodes = extract_file("openapi.yml", src);
+    assert_eq!(openapi_field(&nodes, "User.id").detail, "string");
+    assert_eq!(openapi_field(&nodes, "User.email").detail, "string");
+    assert_eq!(
+        openapi_field(&nodes, "User.roles").detail,
+        "unknown[] | null"
+    );
+}
+
+#[test]
+fn openapi_allof_merges_inline_and_referenced_members() {
+    let src = r##"
+{
+  "openapi": "3.0.0",
+  "components": {
+    "schemas": {
+      "Base": {
+        "type": "object",
+        "required": ["id"],
+        "properties": { "id": { "type": "string" } }
+      },
+      "Timestamps": {
+        "type": "object",
+        "properties": { "createdAt": { "type": "string", "format": "date-time" } }
+      },
+      "Order": {
+        "allOf": [
+          { "$ref": "#/components/schemas/Base" },
+          { "$ref": "#/components/schemas/Timestamps" },
+          {
+            "type": "object",
+            "required": ["total"],
+            "properties": { "total": { "type": "number" } }
+          }
+        ]
+      }
+    }
+  }
+}
+"##;
+    let nodes = extract_file("openapi.json", src);
+    assert_eq!(openapi_field(&nodes, "Order.id").detail, "string");
+    assert_eq!(
+        openapi_field(&nodes, "Order.createdAt").detail,
+        "string | null"
+    );
+    assert_eq!(openapi_field(&nodes, "Order.total").detail, "number");
+}
+
+#[test]
+fn openapi_non_spec_and_invalid_documents_are_ignored() {
+    assert!(extract_file("package.json", r##"{"name":"demo","version":"1.0.0"}"##).is_empty());
+    assert!(extract_file("openapi.json", "{ not json").is_empty());
+    assert!(extract_file("openapi.yaml", "components: [unterminated").is_empty());
+}
+
+#[test]
+fn openapi_seam_ignore_suppresses_property() {
+    let src = r##"
+openapi: 3.0.0
+components:
+  schemas:
+    User:
+      type: object
+      properties:
+        id:
+          type: string
+        passwordHash: # seam-ignore
+          type: string
+        email:
+          type: string
+"##;
+    let nodes = extract_file("openapi.yaml", src);
+    assert!(nodes.iter().any(|n| n.name == "User.id"));
+    assert!(nodes.iter().any(|n| n.name == "User.email"));
+    assert!(
+        !nodes.iter().any(|n| n.name == "User.passwordHash"),
+        "seam-ignore must suppress the property"
+    );
+}
+
+#[test]
+fn openapi_31_type_arrays_and_nullable() {
+    let src = r##"
+{
+  "openapi": "3.1.0",
+  "components": {
+    "schemas": {
+      "User": {
+        "type": "object",
+        "required": ["id"],
+        "properties": {
+          "id": { "type": "string" },
+          "nickname": { "type": ["string", "null"] }
+        }
+      }
+    }
+  }
+}
+"##;
+    let nodes = extract_file("openapi.json", src);
+    assert_eq!(openapi_field(&nodes, "User.id").detail, "string");
+    assert_eq!(
+        openapi_field(&nodes, "User.nickname").detail,
+        "string | null"
+    );
+}
+
+#[test]
+fn openapi_enum_without_explicit_type_is_inferred() {
+    let src = r##"
+{
+  "openapi": "3.0.0",
+  "components": {
+    "schemas": {
+      "Status": { "enum": ["pending", "paid"] },
+      "Priority": { "enum": [1, 2, 3] }
+    }
+  }
+}
+"##;
+    let nodes = extract_file("openapi.json", src);
+    assert_eq!(openapi_field(&nodes, "Status").detail, "string");
+    assert_eq!(openapi_field(&nodes, "Priority").detail, "number");
+}
+
+#[test]
+fn openapi_yaml_descriptions_and_block_scalars_are_skipped() {
+    let src = r##"
+openapi: 3.0.0
+components:
+  schemas:
+    User:
+      description: |
+        A user with a multiline
+        description: not a property
+      type: object
+      properties:
+        id:
+          type: string
+          description: >
+            the user id
+        email:
+          type: string
+"##;
+    let nodes = extract_file("openapi.yaml", src);
+    assert!(nodes.iter().any(|n| n.name == "User.id"));
+    assert!(nodes.iter().any(|n| n.name == "User.email"));
+    assert!(
+        !nodes.iter().any(|n| n.name.contains("description")),
+        "block scalar text must not become fields: {:?}",
+        nodes.iter().map(|n| &n.name).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn openapi_optional_ref_keeps_reference_name() {
+    let src = r##"
+{
+  "openapi": "3.0.0",
+  "components": {
+    "schemas": {
+      "Address": { "type": "object", "properties": { "city": { "type": "string" } } },
+      "User": {
+        "type": "object",
+        "properties": {
+          "address": { "$ref": "#/components/schemas/Address" }
+        }
+      }
+    }
+  }
+}
+"##;
+    let nodes = extract_file("openapi.json", src);
+    assert_eq!(
+        openapi_field(&nodes, "User.address").detail,
+        "Address | null"
+    );
+}
+
+#[test]
+fn swagger_yaml_nested_definition_properties() {
+    let src = r##"
+swagger: "2.0"
+definitions:
+  Order:
+    type: object
+    required:
+      - id
+    properties:
+      id:
+        type: integer
+        format: int64
+      customer:
+        $ref: "#/definitions/Customer"
+      lines:
+        type: array
+        items:
+          $ref: "#/definitions/Line"
+  Customer:
+    type: object
+    properties:
+      name:
+        type: string
+"##;
+    let nodes = extract_file("swagger.yaml", src);
+    assert_eq!(openapi_field(&nodes, "Order.id").detail, "number");
+    assert_eq!(
+        openapi_field(&nodes, "Order.customer").detail,
+        "Customer | null"
+    );
+    assert_eq!(
+        openapi_field(&nodes, "Order.lines").detail,
+        "unknown[] | null"
+    );
+    assert_eq!(
+        openapi_field(&nodes, "Customer.name").detail,
+        "string | null"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Inline `seam-ignore` suppression and extractor edge cases
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ts_seam_ignore_suppresses_inline_and_preceding_field() {
+    let src = r##"
+export interface User {
+  id: number;
+  password_hash: string; // seam-ignore
+  // seam-ignore
+  password_salt: string;
+  email: string;
+}
+"##;
+    let nodes = extract_file("web/user.ts", src);
+    assert!(nodes
+        .iter()
+        .any(|n| n.kind == NodeKind::JsonField && n.name == "User.id"));
+    assert!(nodes
+        .iter()
+        .any(|n| n.kind == NodeKind::JsonField && n.name == "User.email"));
+    assert!(
+        !nodes
+            .iter()
+            .any(|n| n.kind == NodeKind::JsonField && n.name == "User.password_hash"),
+        "inline seam-ignore must suppress the field"
+    );
+    assert!(
+        !nodes
+            .iter()
+            .any(|n| n.kind == NodeKind::JsonField && n.name == "User.password_salt"),
+        "preceding seam-ignore must suppress the field"
+    );
+}
+
+#[test]
+fn ts_seam_ignore_inside_string_literal_is_not_a_directive() {
+    let src = r##"
+const banner = "// seam-ignore";
+export interface User {
+  id: number;
+  email: string;
+}
+"##;
+    let nodes = extract_file("web/user.ts", src);
+    assert!(nodes
+        .iter()
+        .any(|n| n.kind == NodeKind::JsonField && n.name == "User.id"));
+    assert!(nodes
+        .iter()
+        .any(|n| n.kind == NodeKind::JsonField && n.name == "User.email"));
+}
+
+#[test]
+fn rust_seam_ignore_inline_and_attribute_lines() {
+    let src = r##"
+#[derive(Serialize)]
+pub struct User {
+    pub id: u64,
+    pub password_hash: String, // seam-ignore
+    // seam-ignore
+    #[serde(rename = "token")]
+    pub token: String,
+    pub email: String,
+}
+"##;
+    let nodes = extract_file("backend/src/user.rs", src);
+    assert!(nodes
+        .iter()
+        .any(|n| n.kind == NodeKind::JsonField && n.name == "User.id"));
+    assert!(nodes
+        .iter()
+        .any(|n| n.kind == NodeKind::JsonField && n.name == "User.email"));
+    assert!(
+        !nodes
+            .iter()
+            .any(|n| n.kind == NodeKind::JsonField && n.name == "User.password_hash"),
+        "inline seam-ignore must suppress the Rust field"
+    );
+    assert!(
+        !nodes
+            .iter()
+            .any(|n| n.kind == NodeKind::JsonField && n.name == "User.token"),
+        "seam-ignore above a serde attribute must suppress the field"
+    );
+}
+
+#[test]
+fn python_typeddict_fields_extracted() {
+    let src = r##"
+from typing import TypedDict
+
+class OrderPayload(TypedDict):
+    id: int
+    total_amount: float
+    note: str
+"##;
+    let nodes = extract_file("app/schemas.py", src);
+    assert_eq!(
+        nodes
+            .iter()
+            .find(|n| n.name == "OrderPayload.total_amount")
+            .map(|n| n.detail.as_str()),
+        Some("float")
+    );
+    assert!(nodes.iter().any(|n| n.name == "OrderPayload.id"));
+    assert!(nodes.iter().any(|n| n.name == "OrderPayload.note"));
+}
+
+#[test]
+fn python_dataclass_fields_extracted() {
+    let src = r##"
+from dataclasses import dataclass
+
+@dataclass
+class User:
+    id: int
+    email: str
+    nickname: str | None = None
+"##;
+    let nodes = extract_file("app/models.py", src);
+    assert!(nodes.iter().any(|n| n.name == "User"));
+    assert!(nodes
+        .iter()
+        .any(|n| n.name == "User.id" && n.detail == "int"));
+    assert!(nodes
+        .iter()
+        .any(|n| n.name == "User.email" && n.detail == "str"));
+    assert!(nodes.iter().any(|n| n.name == "User.nickname"));
+}
+
+#[test]
+fn python_pydantic_field_alias_extracted() {
+    let src = r##"
+from pydantic import BaseModel, Field
+
+class User(BaseModel):
+    full_name: str = Field(..., alias="fullName")
+    password_hash: str = Field(..., serialization_alias="passwordHash")
+    email: str
+"##;
+    let nodes = extract_file("app/schemas.py", src);
+    assert!(
+        nodes
+            .iter()
+            .any(|n| n.name == "User.fullName" && n.detail == "str"),
+        "Field(alias=...) must win over the Python attribute name: {:?}",
+        nodes.iter().map(|n| &n.name).collect::<Vec<_>>()
+    );
+    assert!(nodes
+        .iter()
+        .any(|n| n.name == "User.passwordHash" && n.detail == "str"));
+    assert!(nodes.iter().any(|n| n.name == "User.email"));
+}
+
+#[test]
+fn python_seam_ignore_suppresses_private_fields() {
+    let src = r##"
+from pydantic import BaseModel
+
+class User(BaseModel):
+    id: int
+    password_hash: str  # seam-ignore
+    # seam-ignore
+    password_salt: str
+    email: str
+"##;
+    let nodes = extract_file("app/schemas.py", src);
+    assert!(nodes.iter().any(|n| n.name == "User.id"));
+    assert!(nodes.iter().any(|n| n.name == "User.email"));
+    assert!(
+        !nodes.iter().any(|n| n.name == "User.password_hash"),
+        "inline # seam-ignore must suppress the Pydantic field"
+    );
+    assert!(
+        !nodes.iter().any(|n| n.name == "User.password_salt"),
+        "preceding # seam-ignore must suppress the Pydantic field"
+    );
+}
+
+#[test]
+fn go_json_omitempty_and_dash_tags() {
+    let src = r##"
+package main
+
+type User struct {
+    ID           int    `json:"id"`
+    Name         string `json:"name,omitempty"`
+    Legacy       string `json:"-"`
+    Untagged     string
+    EmptyTag     string `json:",omitempty"`
+    NumericID    int    `json:"numericId,string"`
+}
+"##;
+    let nodes = extract_file("main.go", src);
+    let names: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::JsonField && n.name.contains('.'))
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(names.contains(&"User.id"), "names: {names:?}");
+    assert!(names.contains(&"User.name"), "names: {names:?}");
+    assert!(
+        !names.contains(&"User.Legacy"),
+        "json:\"-\" must be skipped: {names:?}"
+    );
+    assert!(names.contains(&"User.EmptyTag"), "names: {names:?}");
+    assert!(names.contains(&"User.numericId"), "names: {names:?}");
+}
+
+#[test]
+fn go_seam_ignore_suppresses_private_field() {
+    let src = r##"
+package main
+
+type User struct {
+    ID           int    `json:"id"`
+    PasswordHash string `json:"password_hash"` // seam-ignore
+    Email        string `json:"email"`
+}
+"##;
+    let nodes = extract_file("main.go", src);
+    let names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+    assert!(names.contains(&"User.id"), "names: {names:?}");
+    assert!(names.contains(&"User.email"), "names: {names:?}");
+    assert!(
+        !names.contains(&"User.password_hash"),
+        "seam-ignore must suppress the Go field: {names:?}"
+    );
+}
+
+#[test]
+fn sql_seam_ignore_suppresses_create_and_alter_columns() {
+    let src = r##"
+CREATE TABLE users (
+  id INTEGER PRIMARY KEY,
+  password_hash TEXT, -- seam-ignore
+  email TEXT
+);
+
+ALTER TABLE users ADD COLUMN token TEXT; -- seam-ignore
+ALTER TABLE users DROP COLUMN legacy; -- seam-ignore
+"##;
+    let nodes = extract_file("migrations/001_users.sql", src);
+    let cols: Vec<(&str, &str)> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Column)
+        .map(|n| (n.name.as_str(), n.shape.as_str()))
+        .collect();
+    assert!(cols.contains(&("users.id", "present")), "cols: {cols:?}");
+    assert!(cols.contains(&("users.email", "present")), "cols: {cols:?}");
+    assert!(
+        !cols.iter().any(|(name, _)| *name == "users.password_hash"),
+        "seam-ignore must suppress the CREATE TABLE column: {cols:?}"
+    );
+    assert!(
+        !cols.iter().any(|(name, _)| *name == "users.token"),
+        "seam-ignore must suppress ALTER TABLE ADD COLUMN: {cols:?}"
+    );
+    assert!(
+        !cols.iter().any(|(name, _)| *name == "users.legacy"),
+        "seam-ignore must suppress ALTER TABLE DROP COLUMN: {cols:?}"
+    );
+}
+
+#[test]
+fn sql_rename_column_with_schema_and_quoted_identifiers() {
+    let src = r##"
+ALTER TABLE public.users RENAME COLUMN "email" TO "email_address";
+"##;
+    let nodes = extract_file("migrations/002_rename.sql", src);
+    let cols: Vec<(&str, &str)> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Column)
+        .map(|n| (n.name.as_str(), n.shape.as_str()))
+        .collect();
+    assert!(
+        cols.contains(&("users.email", "dropped")),
+        "old quoted column should be dropped: {cols:?}"
+    );
+    assert!(
+        cols.contains(&("users.email_address", "present")),
+        "new quoted column should be present: {cols:?}"
+    );
+}
+
+#[test]
+fn sql_create_table_column_lines_are_individual() {
+    let src = r##"
+CREATE TABLE users (
+  id INTEGER PRIMARY KEY,
+  email TEXT NOT NULL,
+  name TEXT
+);
+"##;
+    let nodes = extract_file("migrations/003_users.sql", src);
+    let line = |name: &str| {
+        nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::Column && n.name == name)
+            .map(|n| n.line)
+    };
+    assert_eq!(line("users.id"), Some(3));
+    assert_eq!(line("users.email"), Some(4));
+    assert_eq!(line("users.name"), Some(5));
+}
+
+// ---------------------------------------------------------------------------
+// Protobuf schema extractor
+// ---------------------------------------------------------------------------
+
+fn proto_field<'a>(
+    nodes: &'a [seam_core::ir::ContractNode],
+    name: &str,
+) -> &'a seam_core::ir::ContractNode {
+    nodes
+        .iter()
+        .find(|n| n.kind == NodeKind::JsonField && n.name == name)
+        .unwrap_or_else(|| {
+            panic!(
+                "missing Protobuf node `{name}`; got: {:?}",
+                nodes.iter().map(|n| &n.name).collect::<Vec<_>>()
+            )
+        })
+}
+
+#[test]
+fn proto_scalar_types_map_to_canonical_ir() {
+    let src = r##"
+syntax = "proto3";
+package demo;
+
+message User {
+  string id = 1;
+  bytes avatar = 2;
+  bool active = 3;
+  int32 age = 4;
+  int64 score = 5;
+  uint32 levels = 6;
+  uint64 views = 7;
+  sint32 delta = 8;
+  sint64 big = 9;
+  fixed32 f32 = 10;
+  fixed64 f64 = 11;
+  float ratio = 12;
+  double precise = 13;
+}
+"##;
+    let nodes = extract_file("proto/user.proto", src);
+    assert_eq!(proto_field(&nodes, "User").shape, "message");
+    for (field, detail) in [
+        ("User.id", "string"),
+        ("User.avatar", "string"),
+        ("User.active", "boolean"),
+        ("User.age", "number"),
+        ("User.score", "number"),
+        ("User.levels", "number"),
+        ("User.views", "number"),
+        ("User.delta", "number"),
+        ("User.big", "number"),
+        ("User.f32", "number"),
+        ("User.f64", "number"),
+        ("User.ratio", "number"),
+        ("User.precise", "number"),
+    ] {
+        assert_eq!(proto_field(&nodes, field).detail, detail, "field {field}");
+    }
+    assert!(nodes.iter().all(|n| n.lang == "proto"));
+}
+
+#[test]
+fn proto2_required_optional_and_repeated_labels() {
+    let src = r##"
+syntax = "proto2";
+message Legacy {
+  required string id = 1;
+  optional string nickname = 2;
+  repeated string tags = 3;
+}
+"##;
+    let nodes = extract_file("legacy.proto", src);
+    assert_eq!(proto_field(&nodes, "Legacy.id").detail, "string");
+    assert_eq!(
+        proto_field(&nodes, "Legacy.nickname").detail,
+        "string | null"
+    );
+    assert_eq!(proto_field(&nodes, "Legacy.tags").detail, "unknown[]");
+}
+
+#[test]
+fn proto_repeated_custom_types_become_arrays() {
+    let src = r##"
+syntax = "proto3";
+message Order {
+  repeated Line lines = 1;
+  repeated Status statuses = 2;
+}
+"##;
+    let nodes = extract_file("order.proto", src);
+    assert_eq!(proto_field(&nodes, "Order.lines").detail, "Line[]");
+    assert_eq!(proto_field(&nodes, "Order.statuses").detail, "Status[]");
+}
+
+#[test]
+fn proto_map_fields_extract_as_objects() {
+    let src = r##"
+syntax = "proto3";
+message Metrics {
+  map<string, int64> counters = 1;
+  map<string, Line> lines = 2;
+  map<int32, bool> flags = 3 [deprecated = true];
+}
+"##;
+    let nodes = extract_file("metrics.proto", src);
+    assert_eq!(proto_field(&nodes, "Metrics.counters").detail, "object");
+    assert_eq!(proto_field(&nodes, "Metrics.lines").detail, "object");
+    assert_eq!(proto_field(&nodes, "Metrics.flags").detail, "object");
+}
+
+#[test]
+fn proto_nested_messages_are_qualified() {
+    let src = r##"
+syntax = "proto3";
+message Outer {
+  message Inner {
+    string value = 1;
+  }
+  message Deeper {
+    message Leaf {
+      bool ok = 1;
+    }
+  }
+  Inner inner = 1;
+}
+"##;
+    let nodes = extract_file("nested.proto", src);
+    assert_eq!(proto_field(&nodes, "Outer").shape, "message");
+    assert_eq!(proto_field(&nodes, "Outer.Inner").shape, "message");
+    assert_eq!(proto_field(&nodes, "Outer.Inner.value").detail, "string");
+    assert_eq!(proto_field(&nodes, "Outer.inner").detail, "Inner");
+    assert_eq!(proto_field(&nodes, "Outer.Deeper.Leaf").shape, "message");
+    assert_eq!(
+        proto_field(&nodes, "Outer.Deeper.Leaf.ok").detail,
+        "boolean"
+    );
+}
+
+#[test]
+fn proto_enums_and_enum_references() {
+    let src = r##"
+syntax = "proto3";
+enum Status {
+  UNKNOWN = 0;
+  ACTIVE = 1;
+  BANNED = 2;
+}
+message User {
+  Status status = 1;
+}
+"##;
+    let nodes = extract_file("status.proto", src);
+    let status = proto_field(&nodes, "Status");
+    assert_eq!(status.shape, "enum");
+    assert_eq!(status.detail, "UNKNOWN|ACTIVE|BANNED");
+    assert_eq!(proto_field(&nodes, "Status.ACTIVE").detail, "enum_value");
+    assert_eq!(proto_field(&nodes, "User.status").detail, "Status");
+}
+
+#[test]
+fn proto_nested_enum_is_qualified() {
+    let src = r##"
+syntax = "proto3";
+message User {
+  enum Role {
+    ADMIN = 0;
+    USER = 1;
+  }
+  Role role = 1;
+}
+"##;
+    let nodes = extract_file("nested_enum.proto", src);
+    assert_eq!(proto_field(&nodes, "User.Role").shape, "enum");
+    assert_eq!(proto_field(&nodes, "User.Role").detail, "ADMIN|USER");
+    assert_eq!(proto_field(&nodes, "User.Role.USER").detail, "enum_value");
+    assert_eq!(proto_field(&nodes, "User.role").detail, "Role");
+}
+
+#[test]
+fn proto_oneof_groups_and_members() {
+    let src = r##"
+syntax = "proto3";
+message Contact {
+  oneof channel {
+    option (custom.option) = true;
+    string email = 1;
+    string phone = 2;
+    reserved 3;
+  }
+}
+"##;
+    let nodes = extract_file("oneof.proto", src);
+    let group = proto_field(&nodes, "Contact.channel");
+    assert_eq!(group.shape, "oneof");
+    assert_eq!(group.detail, "email|phone");
+    assert_eq!(proto_field(&nodes, "Contact.email").detail, "string | null");
+    assert_eq!(proto_field(&nodes, "Contact.phone").detail, "string | null");
+    assert!(!nodes.iter().any(|n| n.name.contains("custom")));
+}
+
+#[test]
+fn proto_comments_are_ignored() {
+    let src = r##"
+// message Fake { string id = 1; }
+/* message AlsoFake { string id = 1; } */
+syntax = "proto3";
+message Real {
+  string id = 1; // string not_a_field = 2;
+  /* string hidden = 3; */
+  string email = 4;
+}
+"##;
+    let nodes = extract_file("comments.proto", src);
+    let names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+    assert!(names.contains(&"Real.id"), "names: {names:?}");
+    assert!(names.contains(&"Real.email"), "names: {names:?}");
+    for leaked in ["Fake", "AlsoFake", "not_a_field", "hidden"] {
+        assert!(
+            !nodes.iter().any(|n| n.name.contains(leaked)),
+            "`{leaked}` leaked into nodes: {names:?}"
+        );
+    }
+}
+
+#[test]
+fn proto_seam_ignore_suppresses_fields() {
+    let src = r##"
+syntax = "proto3";
+message User {
+  string id = 1;
+  string password_hash = 2; // seam-ignore
+  // seam-ignore
+  string token = 3;
+  string email = 4;
+}
+"##;
+    let nodes = extract_file("private.proto", src);
+    assert!(nodes.iter().any(|n| n.name == "User.id"));
+    assert!(nodes.iter().any(|n| n.name == "User.email"));
+    assert!(
+        !nodes.iter().any(|n| n.name == "User.password_hash"),
+        "inline seam-ignore must suppress the field"
+    );
+    assert!(
+        !nodes.iter().any(|n| n.name == "User.token"),
+        "standalone seam-ignore must suppress the next line"
+    );
+}
+
+#[test]
+fn proto_well_known_types_map_to_canonical_ir() {
+    let src = r##"
+syntax = "proto3";
+message Event {
+  google.protobuf.Timestamp occurred_at = 1;
+  google.protobuf.Struct payload = 2;
+  google.protobuf.Any data = 3;
+  google.protobuf.StringValue nickname = 4;
+  google.protobuf.Int64Value count = 5;
+  google.protobuf.BoolValue enabled = 6;
+  google.protobuf.ListValue items = 7;
+  google.protobuf.Duration elapsed = 8;
+}
+"##;
+    let nodes = extract_file("well_known.proto", src);
+    let detail = |name: &str| proto_field(&nodes, name).detail.as_str();
+    assert_eq!(detail("Event.occurred_at"), "string");
+    assert_eq!(detail("Event.payload"), "object");
+    assert_eq!(detail("Event.data"), "object");
+    assert_eq!(detail("Event.nickname"), "string");
+    assert_eq!(detail("Event.count"), "number");
+    assert_eq!(detail("Event.enabled"), "boolean");
+    assert_eq!(detail("Event.items"), "unknown[]");
+    assert_eq!(detail("Event.elapsed"), "string");
+}
+
+#[test]
+fn proto_services_rpcs_and_imports_are_skipped() {
+    let src = r##"
+syntax = "proto3";
+package shop.v1;
+import "google/protobuf/timestamp.proto";
+option go_package = "shop/v1";
+
+service UserService {
+  rpc GetUser(GetUserRequest) returns (User);
+  rpc ListUsers(ListUsersRequest) returns (ListUsersResponse);
+}
+
+message User {
+  string id = 1;
+}
+"##;
+    let nodes = extract_file("service.proto", src);
+    let names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+    assert!(names.contains(&"User"), "names: {names:?}");
+    assert!(names.contains(&"User.id"), "names: {names:?}");
+    for leaked in ["UserService", "GetUser", "ListUsers", "go_package"] {
+        assert!(
+            !nodes.iter().any(|n| n.name.contains(leaked)),
+            "`{leaked}` leaked into nodes: {names:?}"
+        );
+    }
+}
+
+#[test]
+fn proto_field_options_and_reserved_numbers_are_skipped() {
+    let src = r##"
+syntax = "proto3";
+message User {
+  optional string id = 1 [deprecated = true, json_name = "userId"];
+  reserved 2, 3, 9 to 11;
+  reserved "old_name";
+  string email = 12 [json_name = "emailAddress"];
+}
+"##;
+    let nodes = extract_file("options.proto", src);
+    assert_eq!(proto_field(&nodes, "User.id").detail, "string | null");
+    assert_eq!(proto_field(&nodes, "User.email").detail, "string");
+    let names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+    for leaked in ["deprecated", "json_name", "reserved", "old_name"] {
+        assert!(
+            !nodes.iter().any(|n| n.name.contains(leaked)),
+            "`{leaked}` leaked into nodes: {names:?}"
+        );
+    }
+}
+
+#[test]
+fn proto_package_qualified_type_references_are_preserved() {
+    let src = r##"
+syntax = "proto3";
+message Order {
+  billing.Address address = 1;
+  .other.Customer customer = 2;
+  repeated billing.Line lines = 3;
+}
+"##;
+    let nodes = extract_file("qualified.proto", src);
+    assert_eq!(
+        proto_field(&nodes, "Order.address").detail,
+        "billing.Address"
+    );
+    assert_eq!(
+        proto_field(&nodes, "Order.customer").detail,
+        "other.Customer"
+    );
+    assert_eq!(proto_field(&nodes, "Order.lines").detail, "billing.Line[]");
+}
+
+#[test]
+fn proto_empty_and_malformed_input_does_not_panic() {
+    assert!(extract_file("empty.proto", "").is_empty());
+    let nodes = extract_file("broken.proto", "message { string = ; }");
+    assert!(nodes.iter().all(|n| n.kind == NodeKind::JsonField));
+}
+
+#[test]
+fn proto_message_and_enum_declarations_can_be_seam_ignored() {
+    let src = r##"
+syntax = "proto3";
+// seam-ignore
+message InternalOnly {
+  string secret = 1;
+}
+message Public {
+  string id = 1;
+}
+"##;
+    let nodes = extract_file("ignored_decl.proto", src);
+    assert!(
+        !nodes.iter().any(|n| n.name == "InternalOnly"),
+        "seam-ignore must suppress the message declaration"
+    );
+    assert!(nodes.iter().any(|n| n.name == "Public"));
+}
+
+// ---------------------------------------------------------------------------
+// Zod / Valibot runtime schema extractor
+// ---------------------------------------------------------------------------
+
+fn runtime_field<'a>(
+    nodes: &'a [seam_core::ir::ContractNode],
+    name: &str,
+) -> &'a seam_core::ir::ContractNode {
+    nodes
+        .iter()
+        .find(|n| n.kind == NodeKind::JsonField && n.name == name)
+        .unwrap_or_else(|| {
+            panic!(
+                "missing runtime schema node `{name}`; got: {:?}",
+                nodes.iter().map(|n| &n.name).collect::<Vec<_>>()
+            )
+        })
+}
+
+fn assert_absent(nodes: &[seam_core::ir::ContractNode], name: &str) {
+    assert!(
+        !nodes.iter().any(|n| n.name == name),
+        "`{name}` should not be extracted; got: {:?}",
+        nodes.iter().map(|n| &n.name).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn zod_object_scalars_are_extracted() {
+    let src = r##"
+export const UserSchema = z.object({
+  id: z.string(),
+  age: z.number(),
+  active: z.boolean(),
+  big: z.bigint(),
+  born: z.date(),
+  uid: z.uuid(),
+  nickname: z.string().optional(),
+});
+"##;
+    let nodes = extract_file("web/user-schema.ts", src);
+    let schema = runtime_field(&nodes, "UserSchema");
+    assert_eq!(schema.shape, "zod");
+    assert_eq!(runtime_field(&nodes, "UserSchema.id").detail, "string");
+    assert_eq!(runtime_field(&nodes, "UserSchema.age").detail, "number");
+    assert_eq!(runtime_field(&nodes, "UserSchema.active").detail, "boolean");
+    assert_eq!(runtime_field(&nodes, "UserSchema.big").detail, "number");
+    assert_eq!(runtime_field(&nodes, "UserSchema.born").detail, "string");
+    assert_eq!(runtime_field(&nodes, "UserSchema.uid").detail, "string");
+    assert_eq!(
+        runtime_field(&nodes, "UserSchema.nickname").detail,
+        "string | null"
+    );
+}
+
+#[test]
+fn zod_optional_nullable_nullish_and_default() {
+    let src = r##"
+const ItemSchema = z.object({
+  optional: z.string().optional(),
+  nullable: z.number().nullable(),
+  nullish: z.boolean().nullish(),
+  defaulted: z.string().default("x"),
+  combo: z.string().nullable().optional(),
+});
+"##;
+    let nodes = extract_file("item-schema.ts", src);
+    assert_eq!(
+        runtime_field(&nodes, "ItemSchema.optional").detail,
+        "string | null"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "ItemSchema.nullable").detail,
+        "number | null"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "ItemSchema.nullish").detail,
+        "boolean | null"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "ItemSchema.defaulted").detail,
+        "string"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "ItemSchema.combo").detail,
+        "string | null",
+        "nullable + optional must not duplicate the null suffix"
+    );
+}
+
+#[test]
+fn zod_arrays_and_chained_array_modifier() {
+    let src = r##"
+const CollectionSchema = z.object({
+  tags: z.array(z.string()),
+  matrix: z.array(z.array(z.number())),
+  chained: z.string().array(),
+});
+"##;
+    let nodes = extract_file("collection-schema.ts", src);
+    assert_eq!(
+        runtime_field(&nodes, "CollectionSchema.tags").detail,
+        "unknown[]"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "CollectionSchema.matrix").detail,
+        "unknown[]"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "CollectionSchema.chained").detail,
+        "unknown[]"
+    );
+}
+
+#[test]
+fn zod_enum_and_native_enum() {
+    let src = r##"
+enum Status {
+  Pending,
+  Paid,
+}
+
+const PayloadSchema = z.object({
+  status: z.enum(["pending", "paid"]),
+  nativeStatus: z.nativeEnum(Status),
+});
+"##;
+    let nodes = extract_file("payload-schema.ts", src);
+    assert_eq!(
+        runtime_field(&nodes, "PayloadSchema.status").detail,
+        "string"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "PayloadSchema.nativeStatus").detail,
+        "string"
+    );
+}
+
+#[test]
+fn zod_iso_datetime_date_and_uuid() {
+    let src = r##"
+const EventSchema = z.object({
+  createdAt: z.iso.datetime(),
+  day: z.iso.date(),
+  at: z.iso.time(),
+  identifier: z.uuid(),
+});
+"##;
+    let nodes = extract_file("event-schema.ts", src);
+    for field in [
+        "EventSchema.createdAt",
+        "EventSchema.day",
+        "EventSchema.at",
+        "EventSchema.identifier",
+    ] {
+        assert_eq!(runtime_field(&nodes, field).detail, "string", "{field}");
+    }
+}
+
+#[test]
+fn zod_string_variants_and_coercion() {
+    let src = r##"
+const MixedSchema = z.object({
+  email: z.string().email(),
+  link: z.string().url(),
+  legacyUuid: z.string().uuid(),
+  literal: z.literal("fixed"),
+  numberish: z.coerce.number(),
+  boolish: z.coerce.boolean(),
+});
+"##;
+    let nodes = extract_file("mixed-schema.ts", src);
+    for field in [
+        "MixedSchema.email",
+        "MixedSchema.link",
+        "MixedSchema.legacyUuid",
+        "MixedSchema.literal",
+    ] {
+        assert_eq!(runtime_field(&nodes, field).detail, "string", "{field}");
+    }
+    assert_eq!(
+        runtime_field(&nodes, "MixedSchema.numberish").detail,
+        "number"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "MixedSchema.boolish").detail,
+        "boolean"
+    );
+}
+
+#[test]
+fn zod_extend_merges_fields() {
+    let src = r##"
+export const UserSchema = z.object({
+  id: z.string(),
+}).extend({
+  email: z.string(),
+  age: z.number().optional(),
+});
+"##;
+    let nodes = extract_file("user-schema.ts", src);
+    assert_eq!(runtime_field(&nodes, "UserSchema.id").detail, "string");
+    assert_eq!(runtime_field(&nodes, "UserSchema.email").detail, "string");
+    assert_eq!(
+        runtime_field(&nodes, "UserSchema.age").detail,
+        "number | null"
+    );
+}
+
+#[test]
+fn zod_pick_and_omit_filter_fields() {
+    let src = r##"
+const PublicSchema = z.object({
+  id: z.string(),
+  email: z.string(),
+  secret: z.string(),
+}).pick({ id: true, email: true });
+
+const RedactedSchema = z.object({
+  id: z.string(),
+  secret: z.string(),
+}).omit({ secret: true });
+"##;
+    let nodes = extract_file("filtered-schema.ts", src);
+    assert_eq!(runtime_field(&nodes, "PublicSchema.id").detail, "string");
+    assert_eq!(runtime_field(&nodes, "PublicSchema.email").detail, "string");
+    assert_absent(&nodes, "PublicSchema.secret");
+    assert_eq!(runtime_field(&nodes, "RedactedSchema.id").detail, "string");
+    assert_absent(&nodes, "RedactedSchema.secret");
+}
+
+#[test]
+fn zod_chain_extend_then_pick() {
+    let src = r##"
+export const SummarySchema = z.object({
+  id: z.string(),
+}).extend({
+  email: z.string(),
+}).pick({ email: true });
+"##;
+    let nodes = extract_file("summary-schema.ts", src);
+    assert_absent(&nodes, "SummarySchema.id");
+    assert_eq!(
+        runtime_field(&nodes, "SummarySchema.email").detail,
+        "string"
+    );
+}
+
+#[test]
+fn zod_nested_objects_and_array_objects_become_canonical() {
+    let src = r##"
+const OrderSchema = z.object({
+  address: z.object({ city: z.string() }),
+  lines: z.array(z.object({ sku: z.string(), qty: z.number() })),
+});
+"##;
+    let nodes = extract_file("order-schema.ts", src);
+    assert_eq!(
+        runtime_field(&nodes, "OrderSchema.address").detail,
+        "object"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "OrderSchema.lines").detail,
+        "unknown[]"
+    );
+}
+
+#[test]
+fn zod_strict_and_passthrough_chains_keep_fields() {
+    let src = r##"
+const StrictSchema = z.object({ id: z.string() }).strict();
+const LooseSchema = z.object({ id: z.string() }).passthrough();
+"##;
+    let nodes = extract_file("strict-schema.ts", src);
+    assert_eq!(runtime_field(&nodes, "StrictSchema.id").detail, "string");
+    assert_eq!(runtime_field(&nodes, "LooseSchema.id").detail, "string");
+}
+
+#[test]
+fn valibot_object_scalars_are_extracted() {
+    let src = r##"
+const UserSchema = v.object({
+  id: v.string(),
+  age: v.number(),
+  active: v.boolean(),
+  big: v.bigint(),
+  born: v.date(),
+});
+"##;
+    let nodes = extract_file("web/user-schema.ts", src);
+    assert_eq!(runtime_field(&nodes, "UserSchema").shape, "valibot");
+    assert_eq!(runtime_field(&nodes, "UserSchema.id").detail, "string");
+    assert_eq!(runtime_field(&nodes, "UserSchema.age").detail, "number");
+    assert_eq!(runtime_field(&nodes, "UserSchema.active").detail, "boolean");
+    assert_eq!(runtime_field(&nodes, "UserSchema.big").detail, "number");
+    assert_eq!(runtime_field(&nodes, "UserSchema.born").detail, "string");
+}
+
+#[test]
+fn valibot_optional_variants_add_nullability() {
+    let src = r##"
+const PayloadSchema = v.object({
+  optional: v.optional(v.string()),
+  nullable: v.nullable(v.number()),
+  nullish: v.nullish(v.boolean()),
+  undefinedable: v.undefinedable(v.string()),
+});
+"##;
+    let nodes = extract_file("payload-schema.ts", src);
+    assert_eq!(
+        runtime_field(&nodes, "PayloadSchema.optional").detail,
+        "string | null"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "PayloadSchema.nullable").detail,
+        "number | null"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "PayloadSchema.nullish").detail,
+        "boolean | null"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "PayloadSchema.undefinedable").detail,
+        "string | null"
+    );
+}
+
+#[test]
+fn valibot_array_picklist_and_enum() {
+    let src = r##"
+const DataSchema = v.object({
+  tags: v.array(v.string()),
+  status: v.picklist(["pending", "paid"]),
+  nativeStatus: v.enum(Status),
+});
+"##;
+    let nodes = extract_file("data-schema.ts", src);
+    assert_eq!(runtime_field(&nodes, "DataSchema.tags").detail, "unknown[]");
+    assert_eq!(runtime_field(&nodes, "DataSchema.status").detail, "string");
+    assert_eq!(
+        runtime_field(&nodes, "DataSchema.nativeStatus").detail,
+        "string"
+    );
+}
+
+#[test]
+fn valibot_pipe_modifiers() {
+    let src = r##"
+const ConfigSchema = v.object({
+  email: v.pipe(v.string(), v.email()),
+  count: v.pipe(v.number(), v.minValue(0)),
+  maybe: v.pipe(v.string(), v.optional()),
+  tags: v.pipe(v.array(v.string()), v.minLength(1)),
+});
+"##;
+    let nodes = extract_file("config-schema.ts", src);
+    assert_eq!(runtime_field(&nodes, "ConfigSchema.email").detail, "string");
+    assert_eq!(runtime_field(&nodes, "ConfigSchema.count").detail, "number");
+    assert_eq!(
+        runtime_field(&nodes, "ConfigSchema.maybe").detail,
+        "string | null"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "ConfigSchema.tags").detail,
+        "unknown[]"
+    );
+}
+
+#[test]
+fn valibot_strict_and_loose_objects() {
+    let src = r##"
+const StrictSchema = v.strictObject({
+  id: v.string(),
+});
+
+const LooseSchema = v.looseObject({
+  id: v.string(),
+  extra: v.optional(v.boolean()),
+});
+"##;
+    let nodes = extract_file("strict-schema.ts", src);
+    assert_eq!(runtime_field(&nodes, "StrictSchema.id").detail, "string");
+    assert_eq!(runtime_field(&nodes, "LooseSchema.id").detail, "string");
+    assert_eq!(
+        runtime_field(&nodes, "LooseSchema.extra").detail,
+        "boolean | null"
+    );
+}
+
+#[test]
+fn valibot_partial_marks_all_fields_optional() {
+    let src = r##"
+const PartialUserSchema = v.partial(v.object({
+  id: v.string(),
+  email: v.string(),
+}));
+"##;
+    let nodes = extract_file("partial-schema.ts", src);
+    assert_eq!(
+        runtime_field(&nodes, "PartialUserSchema.id").detail,
+        "string | null"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "PartialUserSchema.email").detail,
+        "string | null"
+    );
+}
+
+#[test]
+fn valibot_pick_and_omit_filter_fields() {
+    let src = r##"
+const PickedSchema = v.pick(v.object({
+  id: v.string(),
+  secret: v.string(),
+}), ["id"]);
+
+const OmittedSchema = v.omit(v.object({
+  id: v.string(),
+  secret: v.string(),
+}), ["secret"]);
+"##;
+    let nodes = extract_file("filtered-schema.ts", src);
+    assert_eq!(runtime_field(&nodes, "PickedSchema.id").detail, "string");
+    assert_absent(&nodes, "PickedSchema.secret");
+    assert_eq!(runtime_field(&nodes, "OmittedSchema.id").detail, "string");
+    assert_absent(&nodes, "OmittedSchema.secret");
+}
+
+#[test]
+fn mixed_interface_and_runtime_schemas_are_both_extracted() {
+    let src = r##"
+export interface UserDTO {
+  id: string;
+  email: string;
+}
+
+export const UserSchema = z.object({
+  id: z.string(),
+  email: z.string(),
+});
+
+export const UserInputSchema = v.object({
+  id: v.string(),
+  email: v.string(),
+});
+"##;
+    let nodes = extract_file("web/user.ts", src);
+    assert_eq!(runtime_field(&nodes, "UserDTO").shape, "interface");
+    assert_eq!(runtime_field(&nodes, "UserDTO.id").detail, "string");
+    assert_eq!(runtime_field(&nodes, "UserSchema").shape, "zod");
+    assert_eq!(runtime_field(&nodes, "UserSchema.id").detail, "string");
+    assert_eq!(runtime_field(&nodes, "UserInputSchema").shape, "valibot");
+    assert_eq!(runtime_field(&nodes, "UserInputSchema.id").detail, "string");
+}
+
+#[test]
+fn runtime_schema_seam_ignore_suppresses_fields() {
+    let src = r##"
+const UserSchema = z.object({
+  id: z.string(),
+  passwordHash: z.string(), // seam-ignore
+  // seam-ignore
+  token: z.string(),
+  email: z.string(),
+});
+"##;
+    let nodes = extract_file("web/private-schema.ts", src);
+    assert!(nodes.iter().any(|n| n.name == "UserSchema.id"));
+    assert!(nodes.iter().any(|n| n.name == "UserSchema.email"));
+    assert_absent(&nodes, "UserSchema.passwordHash");
+    assert_absent(&nodes, "UserSchema.token");
+}
+
+#[test]
+fn runtime_schema_field_line_numbers_are_individual() {
+    let src = r##"
+export const UserSchema = z.object({
+  id: z.string(),
+  email: z.string(),
+});
+"##;
+    let nodes = extract_file("web/user-schema.ts", src);
+    assert_eq!(runtime_field(&nodes, "UserSchema").line, 2);
+    assert_eq!(runtime_field(&nodes, "UserSchema.id").line, 3);
+    assert_eq!(runtime_field(&nodes, "UserSchema.email").line, 4);
+}
+
+#[test]
+fn runtime_schema_comments_inside_object_are_skipped() {
+    let src = r##"
+const UserSchema = z.object({
+  // primary key
+  id: z.string(),
+  /* legacy field */ email: z.string(),
+});
+"##;
+    let nodes = extract_file("web/commented-schema.ts", src);
+    assert_eq!(runtime_field(&nodes, "UserSchema.id").detail, "string");
+    assert_eq!(runtime_field(&nodes, "UserSchema.email").detail, "string");
+    assert!(
+        !nodes.iter().any(|n| n.name.contains("primary")),
+        "comments must not become schema fields"
+    );
+}
+
+#[test]
+fn runtime_schema_plain_identifier_references_are_preserved() {
+    let src = r##"
+const AddressSchema = z.object({ city: z.string() });
+const UserSchema = z.object({
+  address: AddressSchema,
+  tags: z.array(AddressSchema),
+});
+"##;
+    let nodes = extract_file("web/ref-schema.ts", src);
+    assert_eq!(
+        runtime_field(&nodes, "UserSchema.address").detail,
+        "AddressSchema"
+    );
+    assert_eq!(runtime_field(&nodes, "UserSchema.tags").detail, "unknown[]");
+}
+
+#[test]
+fn non_schema_declarations_are_ignored() {
+    let src = r##"
+export const total = items.length;
+const handler = () => 1;
+const config = { retries: 3 };
+"##;
+    let nodes = extract_file("web/plain.ts", src);
+    assert!(
+        nodes
+            .iter()
+            .all(|n| n.shape != "zod" && n.shape != "valibot"),
+        "ordinary const declarations must not become runtime schemas"
+    );
+}
+
+#[test]
+fn multi_format_fixture_extracts_proto_zod_and_valibot() {
+    let proto = include_str!("../../../examples/multi-format-contracts/proto/orders.proto");
+    let proto_nodes = extract_file("proto/orders.proto", proto);
+    assert_eq!(proto_field(&proto_nodes, "Order").shape, "message");
+    assert_eq!(proto_field(&proto_nodes, "Order.id").detail, "string");
+    assert_eq!(
+        proto_field(&proto_nodes, "Order.status").detail,
+        "OrderStatus"
+    );
+    assert_eq!(
+        proto_field(&proto_nodes, "Order.lines").detail,
+        "OrderLine[]"
+    );
+    assert_eq!(proto_field(&proto_nodes, "Order.metadata").detail, "object");
+    assert_eq!(
+        proto_field(&proto_nodes, "Order.created_at").detail,
+        "string"
+    );
+    assert_eq!(
+        proto_field(&proto_nodes, "Order.shipping_address").detail,
+        "Address"
+    );
+    assert_eq!(
+        proto_field(&proto_nodes, "Order.payment").detail,
+        "card_token|invoice_id"
+    );
+    assert_eq!(
+        proto_field(&proto_nodes, "Order.card_token").detail,
+        "string | null"
+    );
+    assert_eq!(
+        proto_field(&proto_nodes, "Order.coupon_code").detail,
+        "string | null"
+    );
+    assert_absent(&proto_nodes, "Order.fraud_fingerprint");
+    assert_eq!(
+        proto_field(&proto_nodes, "OrderStatus").detail,
+        "ORDER_STATUS_UNSPECIFIED|PENDING|PAID|SHIPPED"
+    );
+
+    let ts = include_str!("../../../examples/multi-format-contracts/web/order-schemas.ts");
+    let ts_nodes = extract_file("web/order-schemas.ts", ts);
+    assert_eq!(runtime_field(&ts_nodes, "OrderSchema").shape, "zod");
+    assert_eq!(runtime_field(&ts_nodes, "OrderSchema.id").detail, "string");
+    assert_eq!(
+        runtime_field(&ts_nodes, "OrderSchema.customerEmail").detail,
+        "string"
+    );
+    assert_eq!(
+        runtime_field(&ts_nodes, "OrderSchema.status").detail,
+        "string"
+    );
+    assert_eq!(
+        runtime_field(&ts_nodes, "OrderSchema.lines").detail,
+        "unknown[]"
+    );
+    assert_eq!(
+        runtime_field(&ts_nodes, "OrderSchema.metadata").detail,
+        "object"
+    );
+    assert_eq!(
+        runtime_field(&ts_nodes, "OrderSchema.createdAt").detail,
+        "string"
+    );
+    assert_eq!(
+        runtime_field(&ts_nodes, "OrderSchema.shippingAddress").detail,
+        "object"
+    );
+    assert_eq!(
+        runtime_field(&ts_nodes, "OrderSchema.couponCode").detail,
+        "string | null"
+    );
+    assert_eq!(
+        runtime_field(&ts_nodes, "OrderSchema.trackingUrl").detail,
+        "string | null"
+    );
+    assert_absent(&ts_nodes, "OrderSchema.fraudFingerprint");
+
+    assert_eq!(
+        runtime_field(&ts_nodes, "CreateOrderInputSchema").shape,
+        "valibot"
+    );
+    assert_eq!(
+        runtime_field(&ts_nodes, "CreateOrderInputSchema.customerEmail").detail,
+        "string"
+    );
+    assert_eq!(
+        runtime_field(&ts_nodes, "CreateOrderInputSchema.lines").detail,
+        "unknown[]"
+    );
+    assert_eq!(
+        runtime_field(&ts_nodes, "CreateOrderInputSchema.couponCode").detail,
+        "string | null"
+    );
+
+    assert_eq!(
+        runtime_field(&ts_nodes, "OrderSummarySchema").shape,
+        "valibot"
+    );
+    assert_eq!(
+        runtime_field(&ts_nodes, "OrderSummarySchema.id").detail,
+        "string"
+    );
+    assert_eq!(
+        runtime_field(&ts_nodes, "OrderSummarySchema.status").detail,
+        "string"
+    );
+    assert_absent(&ts_nodes, "OrderSummarySchema.fraudFingerprint");
+}

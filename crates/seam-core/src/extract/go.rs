@@ -3,7 +3,7 @@
 //! producers), `os.Getenv` reads (consumers), inline SQL strings (consumers).
 
 use crate::extract::sql;
-use crate::extract::util::{line_of, run_query, text_of};
+use crate::extract::util::{line_of, run_query, text_of, IgnoreLines};
 use crate::extract::ContractExtractor;
 use crate::index::Lang;
 use crate::ir::{normalize_route_path, ContractNode, NodeKind};
@@ -158,6 +158,7 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
     );
 
     // structs with json tags: type Order struct { ID int `json:"id"` }
+    let ignores = IgnoreLines::parse(text);
     for cap in RE_STRUCT.captures_iter(text) {
         let sname = group(&cap, 1);
         let body = group(&cap, 2);
@@ -165,6 +166,10 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
         let line = line_of(text, base);
         let mut any = false;
         for f in RE_STRUCT_FIELD.captures_iter(body) {
+            let field_line = line_of(text, group_start(&cap, 2) + group_start(&f, 0));
+            if ignores.is_ignored(field_line) {
+                continue;
+            }
             let go_name = group(&f, 1);
             let ty = group(&f, 2).trim().to_string();
             let tag = group(&f, 3);
@@ -182,7 +187,7 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
                 NodeKind::JsonField,
                 "go",
                 file,
-                line_of(text, group_start(&cap, 2) + group_start(&f, 0)),
+                field_line,
                 format!("{sname}.{wire}"),
                 sname.to_string(),
                 ty,

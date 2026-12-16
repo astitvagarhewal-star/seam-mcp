@@ -2,7 +2,7 @@
 //! producers), `std::env::var` / `env!` reads (consumers), inline SQL strings.
 
 use crate::extract::sql;
-use crate::extract::util::{run_query, text_of};
+use crate::extract::util::{run_query, text_of, IgnoreLines};
 use crate::extract::ContractExtractor;
 use crate::index::Lang;
 use crate::ir::{apply_rename_all, normalize_route_path, ContractNode, NodeKind};
@@ -408,6 +408,7 @@ fn collect_http_methods(node: tree_sitter::Node, bytes: &[u8], out: &mut Vec<Str
 /// `#[serde(rename_all = "...")]`; `#[serde(skip)]` fields are omitted).
 fn handle_struct(file: &str, text: &str, strukt: tree_sitter::Node, out: &mut Vec<ContractNode>) {
     let bytes = text.as_bytes();
+    let ignores = IgnoreLines::parse(text);
     // in tree-sitter-rust, attributes are preceding siblings of the item, not children
     let mut has_serde = false;
     let mut rename_all: Option<String> = None;
@@ -465,14 +466,18 @@ fn handle_struct(file: &str, text: &str, strukt: tree_sitter::Node, out: &mut Ve
             .unwrap_or_default();
         // field attributes are preceding siblings of the field_declaration
         let mut rename: Option<String> = None;
-        let mut skip = false;
+        let field_start = child.start_position().row as u32 + 1;
+        let field_end = child.end_position().row as u32 + 1;
+        let mut skip = ignores.is_ignored(field_start) || ignores.is_ignored(field_end);
         let mut sib = child.prev_sibling();
         while let Some(s) = sib {
             if s.kind() != "attribute_item" {
                 break;
             }
             let attr = text_of(s, bytes);
-            if RE_SERDE_SKIP.is_match(&attr) {
+            if RE_SERDE_SKIP.is_match(&attr)
+                || ignores.is_ignored(s.start_position().row as u32 + 1)
+            {
                 skip = true;
             }
             if let Some(cap) = RE_SERDE_RENAME.captures(&attr) {
