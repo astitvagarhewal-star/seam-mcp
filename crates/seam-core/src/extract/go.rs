@@ -11,7 +11,7 @@ use crate::lazy_re::{group, group_start, LazyRe};
 
 static RE_STRUCT: LazyRe = LazyRe::new(r#"(?s)type\s+([A-Za-z_]\w*)\s+struct\s*\{([^}]*)\}"#);
 static RE_STRUCT_FIELD: LazyRe =
-    LazyRe::new(r#"(?m)^\s*[A-Za-z_]\w*\s+[\w\[\]\*., ]+?`json:"([^",]+)"#);
+    LazyRe::new(r#"(?m)^\s*([A-Za-z_]\w*)\s+([^\n`]+?)\s+`json:"([^"]*)"#);
 
 const UPPER_METHODS: [&str; 7] = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"];
 
@@ -52,7 +52,7 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
             .child_by_field_name("field")
             .map(|n| text_of(n, bytes))
             .unwrap_or_default();
-        let method = if UPPER_METHODS.contains(&field.as_str()) {
+        let mut method = if UPPER_METHODS.contains(&field.as_str()) {
             field.clone()
         } else if (field == "HandleFunc" || field == "Handle") && obj == "http" {
             "GET".to_string()
@@ -64,13 +64,21 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
         };
         let mut ac = args.walk();
         let mut children = args.children(&mut ac);
-        let Some(path) = children
+        let Some(mut path) = children
             .find(|c| c.kind() == "interpreted_string_literal")
             .and_then(|c| c.utf8_text(bytes).ok())
             .map(|s| s.trim_matches('"').to_string())
         else {
             return;
         };
+        // Go 1.22 net/http patterns: "GET /api/orders/{id}"
+        if let Some((m, p)) = path.split_once(' ') {
+            let upper = m.to_uppercase();
+            if UPPER_METHODS.contains(&upper.as_str()) {
+                method = upper;
+                path = p.trim().to_string();
+            }
+        }
         let segs = normalize_route_path(&path);
         out.push(ContractNode::new(
             NodeKind::Route,
@@ -99,7 +107,7 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
             .child_by_field_name("field")
             .map(|n| text_of(n, bytes))
             .unwrap_or_default();
-        if obj != "os" || field != "Getenv" {
+        if obj != "os" || (field != "Getenv" && field != "LookupEnv") {
             return;
         }
         let Some(args) = call.child_by_field_name("arguments") else {
@@ -157,15 +165,27 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
         let line = line_of(text, base);
         let mut any = false;
         for f in RE_STRUCT_FIELD.captures_iter(body) {
+            let go_name = group(&f, 1);
+            let ty = group(&f, 2).trim().to_string();
+            let tag = group(&f, 3);
+            let tag_name = tag.split(',').next().unwrap_or("").trim();
+            if tag_name == "-" {
+                continue;
+            }
+            let wire = if tag_name.is_empty() {
+                go_name
+            } else {
+                tag_name
+            };
             any = true;
             out.push(ContractNode::new(
                 NodeKind::JsonField,
                 "go",
                 file,
                 line_of(text, group_start(&cap, 2) + group_start(&f, 0)),
-                format!("{sname}.{}", group(&f, 1)),
+                format!("{sname}.{wire}"),
                 sname.to_string(),
-                String::new(),
+                ty,
             ));
         }
         if any {

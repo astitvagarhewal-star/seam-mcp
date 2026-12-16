@@ -19,7 +19,7 @@ use crate::ir::{ContractNode, NodeKind};
 use crate::lazy_re::{group, group_end, group_start, LazyRe};
 
 static RE_MODEL: LazyRe = LazyRe::new(r#"(?m)^\s*model\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{"#);
-static RE_FIELD: LazyRe = LazyRe::new(r#"(?m)^\s*([a-z_][a-z0-9_]*)\s+(\S[^\n]*)"#);
+static RE_FIELD: LazyRe = LazyRe::new(r#"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s+(\S[^\n]*)"#);
 static RE_MAP: LazyRe = LazyRe::new(r#"@map\(\s*"([^"]+)""#);
 static RE_TABLE_MAP: LazyRe = LazyRe::new(r#"@@map\(\s*"([^"]+)""#);
 static RE_BLOCK_ATTR: LazyRe = LazyRe::new(r#"(?m)^\s*@"#);
@@ -57,6 +57,11 @@ fn block_end(text: &str, open: usize) -> usize {
 }
 
 pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
+    let models: Vec<&str> = RE_MODEL
+        .captures_iter(text)
+        .iter()
+        .map(|cap| group(cap, 1))
+        .collect();
     for cap in RE_MODEL.captures_iter(text) {
         let model = group(&cap, 1);
         let open = group_end(&cap, 0).saturating_sub(1); // position of '{'
@@ -81,6 +86,11 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
                 .map(|c| group(&c, 1).to_lowercase())
                 .unwrap_or_else(|| field.to_lowercase());
             let ty = rest.split_whitespace().next().unwrap_or("").to_string();
+            let base_ty = ty.trim_end_matches('?');
+            // relation fields point at another model and have no DB column
+            if rest.contains("@relation") || models.contains(&base_ty) {
+                continue;
+            }
             out.push(ContractNode::new(
                 NodeKind::Column,
                 "prisma",

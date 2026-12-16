@@ -4,7 +4,50 @@
 
 use crate::ir::*;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// Check if a file path indicates a shared type package.
+/// Common patterns: packages/shared, shared/, common/, types/, @shared/
+fn is_shared_type_file(file: &str) -> bool {
+    let path = file.replace('\\', "/");
+    path.contains("/shared/")
+        || path.contains("/packages/shared/")
+        || path.contains("/common/")
+        || path.contains("/types/")
+        || path.starts_with("shared/")
+        || path.starts_with("packages/shared/")
+        || path.starts_with("common/")
+        || path.starts_with("types/")
+}
+
+fn ref_sort_key(r: &Option<NodeRef>) -> (&str, u32, &str) {
+    match r {
+        Some(n) => (n.file.as_str(), n.line, n.name.as_str()),
+        None => ("", 0, ""),
+    }
+}
+
+fn primary_location(m: &Mismatch) -> (&str, u32) {
+    if let Some(c) = &m.consumer {
+        (c.file.as_str(), c.line)
+    } else if let Some(p) = &m.producer {
+        (p.file.as_str(), p.line)
+    } else {
+        ("", 0)
+    }
+}
+
+/// Deterministic full ordering key for mismatches: severity (errors first),
+/// kind, primary file/line, message, then both node refs.
+fn compare_mismatches(a: &Mismatch, b: &Mismatch) -> std::cmp::Ordering {
+    b.severity
+        .cmp(&a.severity)
+        .then_with(|| a.kind.as_str().cmp(b.kind.as_str()))
+        .then_with(|| primary_location(a).cmp(&primary_location(b)))
+        .then_with(|| a.message.cmp(&b.message))
+        .then_with(|| ref_sort_key(&a.producer).cmp(&ref_sort_key(&b.producer)))
+        .then_with(|| ref_sort_key(&a.consumer).cmp(&ref_sort_key(&b.consumer)))
+}
 
 /// Run all boundary checks over canonical IR nodes. Deterministic: input is
 /// sorted by node id first, and the output is sorted errors-first, then by
@@ -15,30 +58,24 @@ pub fn verify(nodes: &[ContractNode]) -> Vec<Mismatch> {
     let nodes: &[ContractNode] = &sorted;
     let mut out = Vec::new();
     check_routes(nodes, &mut out);
+    check_shared_types(nodes, &mut out);
     check_fields(nodes, &mut out);
     check_columns(nodes, &mut out);
     check_env(nodes, &mut out);
-    out.sort_by(|a, b| {
-        b.severity
-            .cmp(&a.severity)
-            .then_with(|| a.kind.as_str().cmp(b.kind.as_str()))
-            .then_with(|| {
-                let af = a
-                    .consumer
-                    .as_ref()
-                    .or(a.producer.as_ref())
-                    .map(|r| r.file.as_str())
-                    .unwrap_or("");
-                let bf = b
-                    .consumer
-                    .as_ref()
-                    .or(b.producer.as_ref())
-                    .map(|r| r.file.as_str())
-                    .unwrap_or("");
-                af.cmp(bf)
-            })
-    });
+    check_response_shapes(nodes, &mut out);
+    out.sort_by(compare_mismatches);
     out
+}
+
+fn path_matches_prefix(file: &str, prefix: &str) -> bool {
+    let p = prefix.trim_start_matches('/').trim_end_matches('/');
+    if p.is_empty() {
+        return true;
+    }
+    file == p
+        || file
+            .strip_prefix(p)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 pub fn severity_filter(mismatches: Vec<Mismatch>, severity: Option<&str>) -> Vec<Mismatch> {
@@ -64,11 +101,7 @@ pub fn path_filter(mismatches: Vec<Mismatch>, paths: &[String]) -> Vec<Mismatch>
         .filter(|m| {
             let touched = |r: &Option<NodeRef>| {
                 r.as_ref()
-                    .map(|r| {
-                        paths
-                            .iter()
-                            .any(|p| r.file.starts_with(p.trim_start_matches('/')))
-                    })
+                    .map(|r| paths.iter().any(|p| path_matches_prefix(&r.file, p)))
                     .unwrap_or(false)
             };
             touched(&m.producer) || touched(&m.consumer)
@@ -114,53 +147,313 @@ fn check_fields(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
                 && n.name.contains('.')
         })
         .collect();
+    // Prisma columns are also producers for field matching (snake_case -> camelCase)
+    let prisma_columns: Vec<&ContractNode> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Column && n.lang == "prisma" && n.shape == "present")
+        .collect();
+
+    // Collect interface names that have shared type definitions - these are validated by check_shared_types
+    let shared_type_interfaces: HashSet<String> = nodes
+        .iter()
+        .filter(|n| {
+            n.kind == NodeKind::JsonField && !n.name.contains('.') && is_shared_type_file(&n.file)
+        })
+        .map(|n| n.name.clone())
+        .collect();
+
     let consumer_fields: Vec<&ContractNode> = nodes
         .iter()
         .filter(|n| {
             n.kind == NodeKind::JsonField
                 && (n.lang == "ts" || n.lang == "js")
                 && n.name.contains('.')
+                && !is_shared_type_file(&n.file)
         })
         .collect();
 
     for cf in &consumer_fields {
+        let Some((sname, _field)) = cf.name.split_once('.') else {
+            continue;
+        };
+        // Skip if this interface has a shared type definition (validated by check_shared_types)
+        // Also skip if interface name matches a shared type name with/without "Response" suffix
+        let sname_lower = sname.to_lowercase();
+        let is_shared = shared_type_interfaces.iter().any(|st| {
+            let st_lower = st.to_lowercase();
+            st_lower == sname_lower
+                || st_lower.strip_suffix("response").unwrap_or(&st_lower) == sname_lower
+                || sname_lower.strip_suffix("response").unwrap_or(&sname_lower) == st_lower
+        });
+        if is_shared {
+            continue;
+        }
         let Some((sname, field)) = cf.name.split_once('.') else {
             continue;
         };
-        let Some(ps) = structs
+        // First try to match against backend struct fields (rust/python/go)
+        let backend_struct = structs
             .iter()
-            .find(|s| matches!(s.lang.as_str(), "rust" | "python" | "go") && s.name == sname)
-        else {
-            continue;
-        };
+            .find(|s| matches!(s.lang.as_str(), "rust" | "python" | "go") && s.name == sname);
         let prod = producer_fields
             .iter()
             .find(|f| f.shape == sname && f.name.split_once('.').map(|(_, w)| w) == Some(field));
-        match prod {
-            None => out.push(Mismatch {
-                kind: MismatchKind::FieldRemoved,
-                severity: Severity::Error,
-                message: format!(
-                    "`{}` field `{field}` has no matching field in backend struct `{sname}`",
-                    cf.name
-                ),
-                producer: Some(ps.node_ref()),
-                consumer: Some(cf.node_ref()),
-            }),
-            Some(p) => {
-                // compare canonical types (Option<T>/T|null/*T/SQL NULL already normalized)
-                let a = CanonicalType::from_lang(&p.lang, &p.detail);
+        if let Some(p) = prod {
+            // Found match in backend struct fields - compare types
+            let a = CanonicalType::from_lang(&p.lang, &p.detail);
+            let b = CanonicalType::from_lang(&cf.lang, &cf.detail);
+            if a != CanonicalType::Unknown && b != CanonicalType::Unknown && a != b {
+                out.push(Mismatch {
+                    kind: MismatchKind::TypeMismatch,
+                    severity: Severity::Warning,
+                    message: format!(
+                        "`{}` type drift: backend `{}` vs frontend `{}`",
+                        cf.name, p.detail, cf.detail
+                    ),
+                    producer: Some(p.node_ref()),
+                    consumer: Some(cf.node_ref()),
+                });
+            }
+            continue; // matched, no need to check Prisma
+        }
+
+        // No match in backend struct fields - try Prisma columns (snake_case <-> camelCase)
+        // Prisma table name (from @@map or lowercased model) should match TypeScript interface name
+        // e.g., Prisma model User @@map("users") -> table "users", column "users.avatar_url"
+        // TypeScript interface "User" -> field "User.avatarUrl"
+        let prisma_match = prisma_columns.iter().find(|pc| {
+            let Some((table, col)) = pc.name.split_once('.') else {
+                return false;
+            };
+            // Match table name to interface name (case-insensitive, pluralization handling)
+            // users -> User, posts -> Post, etc.
+            let table_singular = table.trim_end_matches('s');
+            if !sname.eq_ignore_ascii_case(table_singular) && !sname.eq_ignore_ascii_case(table) {
+                return false;
+            }
+            // Match column name to field name with case conversion
+            field_names_match(col, field)
+        });
+        match prisma_match {
+            None => {
+                // No match in backend struct or Prisma - report error
+                // Use backend struct as producer ref if available, else first Prisma column for table
+                let producer_ref = backend_struct.map(|s| s.node_ref()).or_else(|| {
+                    prisma_columns
+                        .iter()
+                        .find(|pc| {
+                            let Some((table, _)) = pc.name.split_once('.') else {
+                                return false;
+                            };
+                            let table_singular = table.trim_end_matches('s');
+                            sname.eq_ignore_ascii_case(table_singular)
+                                || sname.eq_ignore_ascii_case(table)
+                        })
+                        .map(|pc| pc.node_ref())
+                });
+                out.push(Mismatch {
+                    kind: MismatchKind::FieldRemoved,
+                    severity: Severity::Error,
+                    message: format!(
+                        "`{}` field `{field}` has no matching field in backend struct `{sname}` or Prisma schema",
+                        cf.name
+                    ),
+                    producer: producer_ref,
+                    consumer: Some(cf.node_ref()),
+                });
+            }
+            Some(pc) => {
+                // Type check against Prisma column
+                let a = CanonicalType::from_lang("prisma", &pc.detail);
                 let b = CanonicalType::from_lang(&cf.lang, &cf.detail);
                 if a != CanonicalType::Unknown && b != CanonicalType::Unknown && a != b {
                     out.push(Mismatch {
                         kind: MismatchKind::TypeMismatch,
                         severity: Severity::Warning,
                         message: format!(
-                            "`{}` type drift: backend `{}` vs frontend `{}`",
-                            cf.name, p.detail, cf.detail
+                            "`{}` type drift: Prisma `{}` vs frontend `{}`",
+                            cf.name, pc.detail, cf.detail
                         ),
-                        producer: Some(p.node_ref()),
+                        producer: Some(pc.node_ref()),
                         consumer: Some(cf.node_ref()),
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Check shared type definitions against both backend structs and frontend interfaces.
+/// Shared types are the source of truth in a monorepo - both backend and frontend must conform.
+fn check_shared_types(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
+    // Find shared type definitions (JsonField nodes from shared package files)
+    let shared_structs: Vec<&ContractNode> = nodes
+        .iter()
+        .filter(|n| {
+            n.kind == NodeKind::JsonField && !n.name.contains('.') && is_shared_type_file(&n.file)
+        })
+        .collect();
+    let shared_fields: Vec<&ContractNode> = nodes
+        .iter()
+        .filter(|n| {
+            n.kind == NodeKind::JsonField && n.name.contains('.') && is_shared_type_file(&n.file)
+        })
+        .collect();
+
+    if shared_structs.is_empty() {
+        return; // no shared types to validate against
+    }
+
+    // Backend producer fields (rust/python/go)
+    let producer_fields: Vec<&ContractNode> = nodes
+        .iter()
+        .filter(|n| {
+            n.kind == NodeKind::JsonField
+                && matches!(n.lang.as_str(), "rust" | "python" | "go")
+                && n.name.contains('.')
+        })
+        .collect();
+
+    // Frontend consumer fields (ts/js) - exclude shared type files
+    let consumer_fields: Vec<&ContractNode> = nodes
+        .iter()
+        .filter(|n| {
+            n.kind == NodeKind::JsonField
+                && (n.lang == "ts" || n.lang == "js")
+                && n.name.contains('.')
+                && !is_shared_type_file(&n.file)
+        })
+        .collect();
+
+    // Group shared fields by struct name
+    let mut shared_fields_by_struct: HashMap<String, Vec<&ContractNode>> = HashMap::new();
+    for sf in &shared_fields {
+        shared_fields_by_struct
+            .entry(sf.shape.clone())
+            .or_default()
+            .push(sf);
+    }
+
+    // Group producer fields by struct name
+    let mut producer_fields_by_struct: HashMap<String, Vec<&ContractNode>> = HashMap::new();
+    for pf in &producer_fields {
+        producer_fields_by_struct
+            .entry(pf.shape.clone())
+            .or_default()
+            .push(pf);
+    }
+
+    // Group consumer fields by interface name
+    let mut consumer_fields_by_iface: HashMap<String, Vec<&ContractNode>> = HashMap::new();
+    for cf in &consumer_fields {
+        consumer_fields_by_iface
+            .entry(cf.shape.clone())
+            .or_default()
+            .push(cf);
+    }
+
+    // For each shared type struct, validate against backend and frontend
+    for shared_struct in &shared_structs {
+        let struct_name = &shared_struct.name;
+        let Some(shared_fields_for_struct) = shared_fields_by_struct.get(struct_name) else {
+            continue;
+        };
+
+        // Find matching backend struct (by name)
+        let backend_match = producer_fields_by_struct.get(struct_name);
+        // Find matching frontend interface (by name or heuristic)
+        let frontend_match = consumer_fields_by_iface.get(struct_name).or_else(|| {
+            consumer_fields_by_iface
+                .keys()
+                .find(|k| {
+                    let k_lower = k.to_lowercase();
+                    let s_lower = struct_name.to_lowercase();
+                    k_lower == s_lower
+                        || k_lower.strip_suffix("response").unwrap_or(&k_lower) == s_lower
+                        || s_lower.strip_suffix("response").unwrap_or(&s_lower) == k_lower
+                })
+                .and_then(|k| consumer_fields_by_iface.get(k))
+        });
+
+        // Validate backend against shared type
+        if let Some(producer_fields_for_struct) = backend_match {
+            for sf in shared_fields_for_struct {
+                let Some((_, sf_field)) = sf.name.split_once('.') else {
+                    continue;
+                };
+                let producer_match = producer_fields_for_struct.iter().find(|pf| {
+                    let Some((_, pf_field)) = pf.name.split_once('.') else {
+                        return false;
+                    };
+                    field_names_match(pf_field, sf_field)
+                });
+
+                if let Some(pf) = producer_match {
+                    let a = CanonicalType::from_lang(&pf.lang, &pf.detail);
+                    let b = CanonicalType::from_lang(&sf.lang, &sf.detail);
+                    if a != CanonicalType::Unknown && b != CanonicalType::Unknown && a != b {
+                        out.push(Mismatch {
+                            kind: MismatchKind::TypeMismatch,
+                            severity: Severity::Warning,
+                            message: format!(
+                                "`{struct_name}.{sf_field}` type drift: shared `{}` vs backend `{}`",
+                                sf.detail, pf.detail
+                            ),
+                            producer: Some(pf.node_ref()),
+                            consumer: Some(sf.node_ref()),
+                        });
+                    }
+                } else {
+                    out.push(Mismatch {
+                        kind: MismatchKind::FieldRemoved,
+                        severity: Severity::Error,
+                        message: format!(
+                            "Shared type `{struct_name}` has field `{sf_field}` but backend struct does not",
+                        ),
+                        producer: None,
+                        consumer: Some(sf.node_ref()),
+                    });
+                }
+            }
+        }
+
+        // Validate frontend against shared type
+        if let Some(consumer_fields_for_iface) = frontend_match {
+            for sf in shared_fields_for_struct {
+                let Some((_, sf_field)) = sf.name.split_once('.') else {
+                    continue;
+                };
+                let consumer_match = consumer_fields_for_iface.iter().find(|cf| {
+                    let Some((_, cf_field)) = cf.name.split_once('.') else {
+                        return false;
+                    };
+                    field_names_match(cf_field, sf_field)
+                });
+
+                if let Some(cf) = consumer_match {
+                    let a = CanonicalType::from_lang(&sf.lang, &sf.detail);
+                    let b = CanonicalType::from_lang(&cf.lang, &cf.detail);
+                    if a != CanonicalType::Unknown && b != CanonicalType::Unknown && a != b {
+                        out.push(Mismatch {
+                            kind: MismatchKind::TypeMismatch,
+                            severity: Severity::Warning,
+                            message: format!(
+                                "`{struct_name}.{sf_field}` type drift: shared `{}` vs frontend `{}`",
+                                sf.detail, cf.detail
+                            ),
+                            producer: Some(sf.node_ref()),
+                            consumer: Some(cf.node_ref()),
+                        });
+                    }
+                } else {
+                    out.push(Mismatch {
+                        kind: MismatchKind::FieldRemoved,
+                        severity: Severity::Error,
+                        message: format!(
+                            "Shared type `{struct_name}` has field `{sf_field}` but frontend interface does not",
+                        ),
+                        producer: Some(sf.node_ref()),
+                        consumer: None,
                     });
                 }
             }
@@ -192,6 +485,17 @@ fn check_columns(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
             _ => {}
         }
     }
+    // effective columns = created/added minus dropped, precomputed per table
+    let mut effective: HashMap<String, HashSet<String>> = HashMap::new();
+    for (t, cols) in &present {
+        let mut live = cols.clone();
+        for (dt, dc) in dropped.keys() {
+            if dt == t {
+                live.remove(dc);
+            }
+        }
+        effective.insert(t.clone(), live);
+    }
     for r in nodes.iter().filter(|n| n.kind == NodeKind::SqlRef) {
         let Some((t, c)) = r.name.split_once('.') else {
             continue;
@@ -199,17 +503,8 @@ fn check_columns(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
         if !tables.contains(t) {
             continue; // unknown table: nothing to check against
         }
-        // effective columns = created/added minus dropped
-        let mut cols = present.get(t).cloned().unwrap_or_default();
-        let dropped_cols: HashSet<String> = dropped
-            .keys()
-            .filter(|(dt, _)| dt == t)
-            .map(|(_, dc)| dc.clone())
-            .collect();
-        for dc in dropped_cols {
-            cols.remove(&dc);
-        }
-        if !cols.contains(c) {
+        let cols = effective.get(t);
+        if !cols.is_some_and(|cols| cols.contains(c)) {
             let producer = dropped
                 .get(&(t.to_string(), c.to_string()))
                 .copied()
@@ -264,9 +559,209 @@ fn check_env(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
     }
 }
 
+/// Check response shape drift: compare backend response body fields against
+/// frontend/shared type interface fields.
+fn check_response_shapes(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
+    let response_shapes: Vec<&ContractNode> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::ResponseShape)
+        .collect();
+    let producer_fields: Vec<&ContractNode> = nodes
+        .iter()
+        .filter(|n| {
+            n.kind == NodeKind::JsonField
+                && matches!(n.lang.as_str(), "rust" | "python" | "go")
+                && n.name.contains('.')
+        })
+        .collect();
+    let consumer_fields: Vec<&ContractNode> = nodes
+        .iter()
+        .filter(|n| {
+            n.kind == NodeKind::JsonField
+                && (n.lang == "ts" || n.lang == "js")
+                && n.name.contains('.')
+                && !is_shared_type_file(&n.file)
+        })
+        .collect();
+
+    // Group producer fields by struct name (shape)
+    let mut producer_fields_by_struct: HashMap<String, Vec<&ContractNode>> = HashMap::new();
+    for pf in &producer_fields {
+        // pf.name format: "StructName.fieldName", pf.shape = "StructName"
+        producer_fields_by_struct
+            .entry(pf.shape.clone())
+            .or_default()
+            .push(pf);
+    }
+
+    // Group consumer fields by interface name (shape)
+    let mut consumer_fields_by_iface: HashMap<String, Vec<&ContractNode>> = HashMap::new();
+    for cf in &consumer_fields {
+        // cf.name format: "InterfaceName.fieldName", cf.shape = "InterfaceName"
+        consumer_fields_by_iface
+            .entry(cf.shape.clone())
+            .or_default()
+            .push(cf);
+    }
+
+    // For each ResponseShape (links route to struct name), compare producer struct fields
+    // to consumer interface fields
+    for rs in &response_shapes {
+        // rs.name format: "ROUTE_NAME.StructName"
+        let Some((route_prefix, struct_name)) = rs.name.split_once('.') else {
+            continue;
+        };
+
+        // Get producer fields for this struct
+        let Some(producer_fields_for_struct) = producer_fields_by_struct.get(struct_name) else {
+            continue; // no producer struct found (maybe not Serde-serialized)
+        };
+
+        // Find matching consumer interface by name heuristic
+        let matched_iface = consumer_fields_by_iface.keys().find(|iface| {
+            let iface_lower = iface.to_lowercase();
+            let struct_lower = struct_name.to_lowercase();
+            // Remove common suffixes for matching
+            let iface_base = iface_lower
+                .strip_suffix("response")
+                .or_else(|| iface_lower.strip_suffix("dto"))
+                .or_else(|| iface_lower.strip_suffix("input"))
+                .or_else(|| iface_lower.strip_suffix("output"))
+                .unwrap_or(&iface_lower);
+            let struct_base = struct_lower
+                .strip_suffix("response")
+                .or_else(|| struct_lower.strip_suffix("dto"))
+                .or_else(|| struct_lower.strip_suffix("input"))
+                .or_else(|| struct_lower.strip_suffix("output"))
+                .unwrap_or(&struct_lower);
+            iface_base == struct_base
+                || iface_lower == struct_lower
+                || iface_lower.contains(struct_base)
+                || struct_lower.contains(iface_base)
+        });
+
+        let Some(iface_name) = matched_iface else {
+            continue; // no matching consumer interface
+        };
+
+        let consumer_fields_for_iface = consumer_fields_by_iface.get(iface_name).unwrap();
+
+        // Compare producer struct fields to consumer interface fields
+        for pf in producer_fields_for_struct {
+            let Some((_, pf_field)) = pf.name.split_once('.') else {
+                continue;
+            };
+            let consumer_match = consumer_fields_for_iface.iter().find(|cf| {
+                let Some((_, cf_field)) = cf.name.split_once('.') else {
+                    return false;
+                };
+                field_names_match(pf_field, cf_field)
+            });
+
+            if let Some(cf) = consumer_match {
+                // Type check
+                let a = CanonicalType::from_lang(&pf.lang, &pf.detail);
+                let b = CanonicalType::from_lang(&cf.lang, &cf.detail);
+                if a != CanonicalType::Unknown && b != CanonicalType::Unknown && a != b {
+                    out.push(Mismatch {
+                        kind: MismatchKind::TypeMismatch,
+                        severity: Severity::Warning,
+                        message: format!(
+                            "`{struct_name}.{pf_field}` type drift: backend `{}` vs frontend `{}`",
+                            pf.detail, cf.detail
+                        ),
+                        producer: Some(pf.node_ref()),
+                        consumer: Some(cf.node_ref()),
+                    });
+                }
+            } else {
+                // Field in producer struct but not in consumer interface
+                out.push(Mismatch {
+                    kind: MismatchKind::FieldRemoved,
+                    severity: Severity::Error,
+                    message: format!(
+                        "Response struct `{struct_name}` (from `{route_prefix}`) has field `{pf_field}` but consumer interface `{iface_name}` does not",
+                    ),
+                    producer: Some(pf.node_ref()),
+                    consumer: None,
+                });
+            }
+        }
+
+        // Check for extra fields in consumer interface not in producer struct
+        for cf in consumer_fields_for_iface {
+            let Some((_, cf_field)) = cf.name.split_once('.') else {
+                continue;
+            };
+            let producer_match = producer_fields_for_struct.iter().find(|pf| {
+                let Some((_, pf_field)) = pf.name.split_once('.') else {
+                    return false;
+                };
+                field_names_match(pf_field, cf_field)
+            });
+
+            if producer_match.is_none() {
+                // Field in consumer interface but not in producer struct
+                out.push(Mismatch {
+                    kind: MismatchKind::FieldRemoved,
+                    severity: Severity::Warning,
+                    message: format!(
+                        "Consumer interface `{iface_name}` has field `{cf_field}` but response struct `{struct_name}` (from `{route_prefix}`) does not",
+                    ),
+                    producer: None,
+                    consumer: Some(cf.node_ref()),
+                });
+            }
+        }
+    }
+}
+
 // Field types are compared as CanonicalType (see ir.rs); the per-language
 // mapping lives in `ir::CanonicalType::from_lang` so extraction and diff share
 // one canonicalization.
+
+/// Convert snake_case to camelCase (e.g., "avatar_url" -> "avatarUrl")
+fn snake_to_camel(s: &str) -> String {
+    let mut result = String::new();
+    let mut capitalize_next = false;
+    for c in s.chars() {
+        if c == '_' {
+            capitalize_next = true;
+        } else if capitalize_next {
+            result.push(c.to_ascii_uppercase());
+            capitalize_next = false;
+        } else {
+            result.push(c);
+        }
+    }
+    result
+}
+
+/// Convert camelCase to snake_case (e.g., "avatarUrl" -> "avatar_url")
+fn camel_to_snake(s: &str) -> String {
+    let mut result = String::new();
+    for c in s.chars() {
+        if c.is_ascii_uppercase() {
+            if !result.is_empty() {
+                result.push('_');
+            }
+            result.push(c.to_ascii_lowercase());
+        } else {
+            result.push(c);
+        }
+    }
+    result
+}
+
+/// Check if two field names match across snake_case/camelCase boundary
+fn field_names_match(producer_field: &str, consumer_field: &str) -> bool {
+    if producer_field == consumer_field {
+        return true;
+    }
+    // Try snake_case <-> camelCase conversion
+    snake_to_camel(producer_field) == consumer_field
+        || camel_to_snake(consumer_field) == producer_field
+}
 
 // ---------- trace_seam ----------
 
@@ -297,6 +792,18 @@ pub fn trace(nodes: &[ContractNode], query: &str, file: Option<&str>) -> TraceRe
             consumers.push(n.clone());
         }
     }
+    let sort_nodes = |v: &mut Vec<ContractNode>| {
+        v.sort_by(|a, b| {
+            (a.file.as_str(), a.line, a.name.as_str(), a.id.as_str()).cmp(&(
+                b.file.as_str(),
+                b.line,
+                b.name.as_str(),
+                b.id.as_str(),
+            ))
+        });
+    };
+    sort_nodes(&mut producers);
+    sort_nodes(&mut consumers);
     TraceResult {
         query: query.to_string(),
         producers,
@@ -373,6 +880,22 @@ pub fn dead_contracts(nodes: &[ContractNode]) -> Vec<DeadContract> {
             });
         }
     }
+    out.sort_by(|a, b| {
+        (
+            a.kind.as_str(),
+            a.node.file.as_str(),
+            a.node.line,
+            a.node.name.as_str(),
+            a.node.id.as_str(),
+        )
+            .cmp(&(
+                b.kind.as_str(),
+                b.node.file.as_str(),
+                b.node.line,
+                b.node.name.as_str(),
+                b.node.id.as_str(),
+            ))
+    });
     out
 }
 
@@ -389,15 +912,23 @@ pub struct BoundarySummary {
 #[derive(Clone, Debug, Serialize)]
 pub struct SeamMap {
     pub boundaries: Vec<BoundarySummary>,
-    pub totals: HashMap<String, usize>,
+    pub totals: BTreeMap<String, usize>,
 }
 
 pub fn seam_map(nodes: &[ContractNode]) -> SeamMap {
     let count = |k: NodeKind| nodes.iter().filter(|n| n.kind == k).count();
     let examples = |k: NodeKind| {
-        nodes
-            .iter()
-            .filter(|n| n.kind == k)
+        let mut matches: Vec<&ContractNode> = nodes.iter().filter(|n| n.kind == k).collect();
+        matches.sort_by(|a, b| {
+            (a.file.as_str(), a.line, a.name.as_str(), a.id.as_str()).cmp(&(
+                b.file.as_str(),
+                b.line,
+                b.name.as_str(),
+                b.id.as_str(),
+            ))
+        });
+        matches
+            .into_iter()
             .take(5)
             .map(|n| format!("{} ({}:{})", n.name, n.file, n.line))
             .collect()
@@ -421,8 +952,14 @@ pub fn seam_map(nodes: &[ContractNode]) -> SeamMap {
             consumers: count(NodeKind::EnvRead),
             examples: examples(NodeKind::EnvKey),
         },
+        BoundarySummary {
+            boundary: "response_shape",
+            producers: count(NodeKind::ResponseShape),
+            consumers: count(NodeKind::JsonField), // consumers compare against interface fields
+            examples: examples(NodeKind::ResponseShape),
+        },
     ];
-    let mut totals = HashMap::new();
+    let mut totals = BTreeMap::new();
     for k in [
         NodeKind::Route,
         NodeKind::FetchCall,
@@ -431,6 +968,7 @@ pub fn seam_map(nodes: &[ContractNode]) -> SeamMap {
         NodeKind::SqlRef,
         NodeKind::EnvKey,
         NodeKind::EnvRead,
+        NodeKind::ResponseShape,
     ] {
         totals.insert(k.as_str().to_string(), count(k));
     }

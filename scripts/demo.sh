@@ -8,25 +8,34 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FIXTURE="$ROOT/examples/broken-fullstack"
 BIN="$ROOT/scripts/run-seam.sh"
 
+# Work on a throwaway copy so the checked-in fixture is never modified and the
+# demo is safe to run repeatedly or in parallel with tests/readers.
+WORK="$(mktemp -d)"
+cleanup() {
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+cp -R "$FIXTURE/." "$WORK/"
+rm -rf "$WORK/.seam"
+
 echo "== 1. one-shot verify on the seeded broken fixture =="
-"$BIN" verify --root "$FIXTURE" || true
+"$BIN" verify --root "$WORK" || true
 
 echo
 echo "== 2. PostToolUse hook on a BREAKING edit (frontend now fetches a route the backend never defined) =="
-cp "$FIXTURE/frontend/src/api.ts" "$FIXTURE/frontend/src/api.ts.bak"
-cleanup() {
-  mv "$FIXTURE/frontend/src/api.ts.bak" "$FIXTURE/frontend/src/api.ts" 2>/dev/null || true
-  rm -rf "$FIXTURE/.seam" "$CLEAN_DIR"
-}
-trap cleanup EXIT
-sed -i 's#fetch(`/api/orders/#fetch(`/api/legacy-orders/#' "$FIXTURE/frontend/src/api.ts"
-printf '%s\n' '{"cwd":"'"$FIXTURE"'","tool_input":{"file_path":"'"$FIXTURE"'/frontend/src/api.ts"}}' \
+API_TS="$WORK/frontend/src/api.ts"
+cp "$API_TS" "$API_TS.bak"
+TMP_TS="$WORK/frontend/src/api.ts.tmp"
+# POSIX sed to a temp file instead of GNU-only `sed -i`.
+sed 's#fetch(`/api/orders/#fetch(`/api/legacy-orders/#' "$API_TS" > "$TMP_TS"
+mv "$TMP_TS" "$API_TS"
+printf '%s\n' '{"cwd":"'"$WORK"'","tool_input":{"file_path":"'"$API_TS"'"}}' \
   | "$BIN" hook-post-edit || true
-mv "$FIXTURE/frontend/src/api.ts.bak" "$FIXTURE/frontend/src/api.ts"
+mv "$API_TS.bak" "$API_TS"
 
 echo
 echo "== 3. hook is SILENT (no output, exit 0) on a clean repo =="
-CLEAN_DIR="$(mktemp -d)"
+CLEAN_DIR="$WORK/clean"
 mkdir -p "$CLEAN_DIR/backend/src" "$CLEAN_DIR/frontend/src"
 cat > "$CLEAN_DIR/backend/src/main.rs" <<'RS'
 use axum::{routing::get, Json};

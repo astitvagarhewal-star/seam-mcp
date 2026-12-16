@@ -9,6 +9,7 @@ use seam_core::diff;
 use seam_core::index::{canonical_root, resolve_in_root};
 use seam_core::ir::NodeKind;
 use seam_mcp::hook::handle_payload;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -235,6 +236,226 @@ fn concurrent_hook_and_verify_access_has_no_lock_errors() {
     for h in handles {
         h.join().unwrap();
     }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+// Extra adversarial path sandboxing: nested traversal, both separators in CLI
+// filters, symlinked directories, and non-existent in-root paths.
+#[test]
+fn path_traversal_variants_and_symlink_directories_are_rejected() {
+    let root = temp_root("traversal-variants");
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::write(root.join("sub/ok.ts"), "fetch('/api/ok');\n").unwrap();
+
+    // lexical traversal through nested segments is rejected
+    assert!(resolve_in_root(&root, "../escape.ts").is_err());
+    assert!(resolve_in_root(&root, "sub/../../escape.ts").is_err());
+    assert!(resolve_in_root(&root, "/etc/passwd").is_err());
+    // a missing path that stays inside root resolves cleanly without duplicate root
+    let inside = resolve_in_root(&root, "newdir/new.ts").unwrap();
+    assert_eq!(inside, root.join("newdir/new.ts"));
+    assert!(inside.starts_with(&root));
+
+    // symlinked directory pointing outside the root must never be followed
+    let outside_dir = std::env::temp_dir().join(format!("seam-outside-dir-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&outside_dir);
+    fs::create_dir_all(&outside_dir).unwrap();
+    fs::write(
+        outside_dir.join("secret.ts"),
+        "fetch('/api/outside-secret');\nconst x = process.env.OUTSIDE_SECRET;\n",
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(&outside_dir, root.join("linked-dir")).unwrap();
+        // canonicalization resolves the symlinked directory outside the root
+        assert!(resolve_in_root(&root, "linked-dir/secret.ts").is_err());
+
+        let mut store = Store::open(&root).unwrap();
+        let changed = store.index_file("linked-dir/secret.ts").unwrap();
+        assert!(!changed, "symlinked dir target must not be indexed");
+        store.index_repo().unwrap();
+        let nodes = store.all_nodes().unwrap();
+        assert!(
+            nodes
+                .iter()
+                .all(|n| !n.file.contains("linked-dir") && !n.name.contains("outside-secret")),
+            "outside content leaked into index: {nodes:?}"
+        );
+
+        let payload = hook_payload(&root, &root.join("linked-dir/secret.ts").to_string_lossy());
+        let out = handle_payload(&payload).unwrap();
+        assert!(out.is_empty(), "symlink escape hook output: {out}");
+    }
+
+    // both `/` and `\` traversal filters are rejected by the CLI before indexing
+    for bad in ["../escape.ts", "sub/../../escape.ts", "..\\escape.ts"] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_seam-mcp"))
+            .args(["verify", "--root"])
+            .arg(&root)
+            .args(["--paths", bad])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "verify accepted traversal filter {bad:?}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("must stay inside the workspace root"),
+            "unexpected stderr for {bad:?}: {stderr}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&outside_dir);
+    let _ = fs::remove_dir_all(&root);
+}
+
+// Malformed UTF-8 / binary payloads and deeply nested directories are indexed
+// (or skipped) cleanly — no panics, no invalid output, stable re-index.
+#[test]
+fn malformed_utf8_binary_files_and_deep_dirs_are_safe() {
+    let root = temp_root("malformed-deep");
+
+    // deeply nested directory tree (40 levels)
+    let mut deep = root.clone();
+    for i in 0..40 {
+        deep = deep.join(format!("d{i:02}"));
+    }
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(
+        deep.join("deep.ts"),
+        "const k = process.env.DEEP_KEY;\nfetch('/api/deep');\n",
+    )
+    .unwrap();
+
+    // invalid UTF-8 bytes mixed into source-looking files
+    fs::write(
+        root.join("bad_utf8.ts"),
+        [
+            b"const k = process.env.BAD_KEY;\nfetch('/api/bad');\n".as_slice(),
+            &[0xff, 0xfe, 0x00, 0x80],
+            b"\n// trailing\n".as_slice(),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("binary.sql"),
+        [0xde, 0xad, 0xbe, 0xef, 0x00, 0xff, b'\n', b'X', b'X', b'\n'],
+    )
+    .unwrap();
+    fs::write(
+        root.join("image.png"),
+        [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff],
+    )
+    .unwrap();
+
+    let mut store = Store::open(&root).unwrap();
+    let changed = store.index_repo().unwrap();
+    assert!(changed >= 1, "deep.ts should have been indexed");
+
+    let nodes = store.all_nodes().unwrap();
+    let deep_rel = format!(
+        "{}/deep.ts",
+        (0..40)
+            .map(|i| format!("d{i:02}"))
+            .collect::<Vec<_>>()
+            .join("/")
+    );
+    assert!(
+        nodes
+            .iter()
+            .any(|n| n.file == deep_rel && n.name.contains("/api/deep")),
+        "deep nested file nodes missing; files: {:?}",
+        nodes.iter().map(|n| &n.file).collect::<HashSet<_>>()
+    );
+    // every field already lives in Rust Strings (valid UTF-8); verify is stable
+    let _ = diff::verify(&nodes);
+    let _ = diff::seam_map(&nodes);
+    let changed_again = store.index_repo().unwrap();
+    assert_eq!(
+        changed_again, 0,
+        "second pass over malformed files should be stable"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+// The hook command always exits 0 and keeps stdout empty even when stdin is
+// oversized or not valid JSON; errors belong on stderr only.
+#[test]
+fn hook_command_handles_oversized_and_malformed_stdin() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let root = temp_root("hook-bad-stdin");
+    let bin = env!("CARGO_BIN_EXE_seam-mcp");
+
+    for payload in [
+        vec![b'{'; 1024 * 1024 + 4096], // over the 1MB read cap
+        b"not json at all".to_vec(),
+    ] {
+        let mut child = Command::new(bin)
+            .arg("hook-post-edit")
+            .current_dir(&root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&payload).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "hook must exit 0 on bad stdin, got {:?}",
+            out.status
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "hook stdout must stay empty on bad stdin, got: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+// Hook contract: even invalid UTF-8 on stdin must not escape as a non-zero
+// exit code (the hook must always exit 0 and log errors to stderr only).
+#[test]
+fn hook_command_invalid_utf8_stdin_exits_zero() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let root = temp_root("hook-invalid-utf8");
+    let bin = env!("CARGO_BIN_EXE_seam-mcp");
+    let mut child = Command::new(bin)
+        .arg("hook-post-edit")
+        .current_dir(&root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"not json at all \xff\xfe")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "hook must exit 0 on invalid-UTF-8 stdin, got {:?} (stderr: {})",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty(), "hook stdout must stay empty");
 
     let _ = fs::remove_dir_all(&root);
 }

@@ -88,9 +88,10 @@ fn to_mcp(e: SeamError) -> McpError {
     }
 }
 
-/// Reject path filters that try to escape the workspace root (`..` segments).
+/// Reject path filters that try to escape the workspace root (`..` segments,
+/// either separator).
 fn validate_rel_filter(p: &str) -> Result<(), McpError> {
-    if p.split('/').any(|seg| seg == "..") {
+    if p.split(['/', '\\']).any(|seg| seg == "..") {
         return Err(to_mcp(SeamError::InvalidInput(format!(
             "path `{p}` must stay inside the workspace root"
         ))));
