@@ -1,0 +1,30 @@
+syntax = "proto3";
+
+package commerce.orders;
+
+// Canonical cross-service contract for the polyglot commerce flow.
+// The same Order/OrderItem entities are represented in:
+//   - db/migrations/*.sql
+//   - rust-service/src/models.rs
+//   - python-worker/models.py
+//   - go-gateway/types.go
+//   - frontend/src/schemas.ts
+message Order {
+  string id = 1;
+  string customer_email = 2;
+  string status = 3;
+  // Renamed from `total` to `total_amount`; the frontend still expects `total`.
+  int64 total_amount = 4;
+  // Deliberate drift #2 (nullability): nullable on the wire, required in the UI.
+  optional string coupon_code = 5;
+  // Deliberate drift #4 (type): integer cents on the wire, string in the UI.
+  int64 total_cents = 6;
+  string currency = 7;
+  repeated OrderItem items = 8;
+}
+
+message OrderItem {
+  string sku = 1;
+  int32 quantity = 2;
+  int64 unit_price_cents = 3;
+}

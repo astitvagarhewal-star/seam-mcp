@@ -145,3 +145,28 @@ These are load-bearing. Breaking any of them breaks the product's promise:
   switching to WAL (with a race-tolerant retry), and all blocking store work in
   the MCP server is serialized through a semaphore + `spawn_blocking`, so
   parallel tool calls can't corrupt the index or deadlock the runtime.
+
+## Cross-Language Normalization
+
+### Name Canonicalization
+
+The `canonical_name()` function normalizes identifiers across languages:
+- Handles snake_case (`user_id`), camelCase (`userId`), PascalCase (`UserID`),
+  and kebab-case (`user-id`) → `user_id`
+- Used for struct/type matching where naming conventions differ across languages
+
+### Nullability Detection
+
+The IR includes `Nullability` (Required/Optional) and `NullabilitySeverity` (Breaking/Warning):
+- Backend `Option<T>` / `T | null` / `*T` / `NULL` → `Nullability::Optional`
+- Backend `T` / `T | undefined?` / non-nullable pointer / `NOT NULL` → `Nullability::Required`
+- Severity tiers:
+  - **Breaking (Error):** Backend required + frontend optional → potential runtime null errors
+  - **Warning:** Backend optional + frontend required → defensive coding (handles missing values)
+
+### Incremental Index GC
+
+The SQLite index supports incremental garbage collection:
+- `current_files()` returns the set of files currently indexed
+- `purge_stale_entries(&current_files)` removes nodes for files that no longer exist
+- `index_repo_and_purge()` combines both operations for clean post-edit indexing

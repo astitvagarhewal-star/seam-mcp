@@ -7,4 +7,8 @@ brag-output-*/
 node_modules/
 .DS_Store
 *.db
-*.sqlite*
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal

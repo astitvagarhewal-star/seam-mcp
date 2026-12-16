@@ -282,12 +282,35 @@ impl Store {
         Ok(changed)
     }
 
+    /// Full incremental index: index all files and purge stale entries.
+    /// This is the recommended entry point for hook execution.
+    /// Returns (files_changed, files_purged).
+    pub fn index_repo_and_purge(&mut self) -> Result<(usize, usize)> {
+        let changed = self.index_repo()?;
+        let current = self.current_files()?;
+        let purged = self.purge_stale_entries(&current)?;
+        Ok((changed, purged))
+    }
+
+    /// Returns the set of files currently indexed in the database.
+    /// Used for incremental GC to identify stale entries.
+    pub fn current_files(&self) -> Result<std::collections::HashSet<String>> {
+        let mut stmt = self.conn.prepare("SELECT path FROM files")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let files: std::collections::HashSet<String> = rows
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .into_iter()
+            .collect();
+        Ok(files)
+    }
+
     /// Purge nodes and files entries for paths no longer in the repo.
     /// This must be called after indexing to detect deleted/renamed files.
     pub fn purge_stale_entries(
         &mut self,
         current_files: &std::collections::HashSet<String>,
-    ) -> Result<()> {
+    ) -> Result<usize> {
+        let mut purged = 0;
         // Get all tracked files from the database
         let tracked: std::collections::HashSet<String> = self
             .conn
@@ -322,10 +345,11 @@ impl Store {
             if should_purge {
                 tracing::debug!(file = %path, "purging stale index entry (deleted/renamed file)");
                 self.remove_file(&path)?;
+                purged += 1;
             }
         }
 
-        Ok(())
+        Ok(purged)
     }
 
     pub fn all_nodes(&self) -> Result<Vec<ContractNode>> {

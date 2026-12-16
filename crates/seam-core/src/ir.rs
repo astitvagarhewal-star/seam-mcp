@@ -582,3 +582,178 @@ impl CanonicalType {
         }
     }
 }
+
+/// Indicates whether a field/column is required or optional/nullable.
+/// Used for cross-language nullability severity tiers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Nullability {
+    /// Field/column is always present (NOT NULL / non-optional)
+    Required,
+    /// Field/column may be absent or null (NULL / optional)
+    Optional,
+}
+
+impl std::fmt::Display for Nullability {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Nullability::Required => write!(f, "required"),
+            Nullability::Optional => write!(f, "optional"),
+        }
+    }
+}
+
+impl Nullability {
+    /// Determine nullability from language-specific type annotation.
+    /// This is a simplified heuristic; actual extraction may need refinement.
+    pub fn from_type_annotation(lang: &str, ty: &str) -> Nullability {
+        match lang {
+            "rust" => {
+                // Option<T> is optional, T not wrapped in Option is required
+                let t = ty.trim();
+                if t.starts_with("Option<") {
+                    Nullability::Optional
+                } else {
+                    Nullability::Required
+                }
+            }
+            "typescript" | "ts" | "js" => {
+                let t = ty.trim();
+                // Union with null/undefined is optional
+                if t.contains("| null") || t.contains("| undefined") || t.starts_with("?") {
+                    Nullability::Optional
+                } else {
+                    Nullability::Required
+                }
+            }
+            "python" => {
+                let t = ty.trim();
+                // Optional[X] or X | None is optional
+                if t.starts_with("Optional[") || t.contains("| None") {
+                    Nullability::Optional
+                } else {
+                    Nullability::Required
+                }
+            }
+            "go" => {
+                let t = ty.trim();
+                // *T is optional, T is required
+                if t.starts_with('*') {
+                    Nullability::Optional
+                } else {
+                    Nullability::Required
+                }
+            }
+            "prisma" => {
+                // Prisma model fields are required unless suffixed with `?`.
+                if ty.trim().ends_with('?') {
+                    Nullability::Optional
+                } else {
+                    Nullability::Required
+                }
+            }
+            "sql" => {
+                let t = ty.to_lowercase();
+                // NOT NULL columns are required, otherwise optional
+                if t.contains("not null") {
+                    Nullability::Required
+                } else {
+                    Nullability::Optional
+                }
+            }
+            _ => Nullability::Required,
+        }
+    }
+}
+
+/// Severity tier for nullability mismatches between layers.
+/// A Breaking mismatch indicates a data-contract violation that could cause runtime errors.
+/// A Warning indicates a potential issue but not a hard contract violation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NullabilitySeverity {
+    /// Backend required, frontend optional: may cause runtime nulls where not expected
+    /// This is a breaking change that can cause runtime errors
+    Breaking,
+    /// Backend optional, frontend required: defensive, handles missing values
+    /// Or same layer comparison (informational)
+    Warning,
+}
+
+impl NullabilitySeverity {
+    /// Determine the severity of a nullability mismatch between backend and frontend types.
+    /// Backend is the producer (source of truth), frontend is the consumer.
+    pub fn from_nullability(backend: Nullability, frontend: Nullability) -> Option<Self> {
+        match (backend, frontend) {
+            // Backend requires non-null, frontend accepts null: breaking
+            // Client code may not handle null case properly
+            (Nullability::Required, Nullability::Optional) => Some(NullabilitySeverity::Breaking),
+            // Backend allows null, frontend requires non-null: warning
+            // Client code handles nulls correctly (defensive)
+            (Nullability::Optional, Nullability::Required) => Some(NullabilitySeverity::Warning),
+            // Same nullability: no issue
+            (Nullability::Required, Nullability::Required) => None,
+            (Nullability::Optional, Nullability::Optional) => None,
+        }
+    }
+}
+
+/// Convert a name to canonical form for cross-language matching.
+/// Handles snake_case, camelCase, PascalCase, kebab-case -> all become snake_case lowercase.
+/// This allows matching `user_id` (Python/SQL), `userId` (TS), and `UserID` (Go).
+pub fn canonical_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut prev_was_lower = false;
+    for c in name.chars() {
+        if c == '_' || c == '-' {
+            // separators become underscore
+            if !out.ends_with('_') {
+                out.push('_');
+            }
+            prev_was_lower = false;
+        } else if c.is_uppercase() {
+            if prev_was_lower && !out.is_empty() {
+                out.push('_');
+            }
+            out.push(c.to_ascii_lowercase());
+            prev_was_lower = false;
+        } else {
+            out.push(c);
+            prev_was_lower = c.is_ascii_lowercase();
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_canonical_name_snake_case() {
+        assert_eq!(canonical_name("user_id"), "user_id");
+        assert_eq!(canonical_name("total_amount"), "total_amount");
+        assert_eq!(canonical_name("api_key_id"), "api_key_id");
+    }
+
+    #[test]
+    fn test_canonical_name_camel_case() {
+        assert_eq!(canonical_name("userId"), "user_id");
+        assert_eq!(canonical_name("totalAmount"), "total_amount");
+        assert_eq!(canonical_name("apiKeyId"), "api_key_id");
+    }
+
+    #[test]
+    fn test_canonical_name_pascal_case() {
+        assert_eq!(canonical_name("UserID"), "user_id");
+        assert_eq!(canonical_name("TotalAmount"), "total_amount");
+        assert_eq!(canonical_name("APIKey"), "apikey"); // consecutive uppercase treated as acronym
+    }
+
+    #[test]
+    fn test_canonical_name_mixed() {
+        assert_eq!(canonical_name("getUserById"), "get_user_by_id");
+        assert_eq!(canonical_name("Total_Amount"), "total_amount");
+        assert_eq!(canonical_name("user-id"), "user_id");
+    }
+}

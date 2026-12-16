@@ -191,23 +191,57 @@ fn check_fields(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
         let Some((sname, field)) = cf.name.split_once('.') else {
             continue;
         };
-        // First try to match against backend struct fields (rust/python/go)
-        let backend_struct = structs
-            .iter()
-            .find(|s| matches!(s.lang.as_str(), "rust" | "python" | "go") && s.name == sname);
-        let prod = producer_fields
-            .iter()
-            .find(|f| f.shape == sname && f.name.split_once('.').map(|(_, w)| w) == Some(field));
+        // First try to match against backend struct fields (rust/python/go).
+        // Canonical name matching treats snake_case, camelCase, and PascalCase
+        // as equivalent struct names while keeping field names exact.
+        let sname_canonical = canonical_name(sname);
+        let backend_struct = structs.iter().find(|s| {
+            matches!(s.lang.as_str(), "rust" | "python" | "go")
+                && canonical_name(&s.name) == sname_canonical
+        });
+        let prod = producer_fields.iter().find(|f| {
+            let f_field = f.name.split_once('.').map(|(_, w)| w);
+            let shape_matches = backend_struct.map_or_else(
+                || canonical_name(&f.shape) == sname_canonical,
+                |s| f.shape == s.name,
+            );
+            shape_matches && f_field == Some(field)
+        });
         if let Some(p) = prod {
             // Found match in backend struct fields - compare types
             let a = CanonicalType::from_lang(&p.lang, &p.detail);
             let b = CanonicalType::from_lang(&cf.lang, &cf.detail);
+            let backend_null = Nullability::from_type_annotation(&p.lang, &p.detail);
+            let frontend_null = Nullability::from_type_annotation(&cf.lang, &cf.detail);
+            let nullability_issue =
+                NullabilitySeverity::from_nullability(backend_null, frontend_null);
             if a != CanonicalType::Unknown && b != CanonicalType::Unknown && a != b {
+                let severity = nullability_issue
+                    .map(|s| match s {
+                        NullabilitySeverity::Breaking => Severity::Error,
+                        NullabilitySeverity::Warning => Severity::Warning,
+                    })
+                    .unwrap_or(Severity::Warning);
                 out.push(Mismatch {
                     kind: MismatchKind::TypeMismatch,
-                    severity: Severity::Warning,
+                    severity,
                     message: format!(
                         "`{}` type drift: backend `{}` vs frontend `{}`",
+                        cf.name, p.detail, cf.detail
+                    ),
+                    producer: Some(p.node_ref()),
+                    consumer: Some(cf.node_ref()),
+                });
+            } else if let Some(severity_enum) = nullability_issue {
+                let severity = match severity_enum {
+                    NullabilitySeverity::Breaking => Severity::Error,
+                    NullabilitySeverity::Warning => Severity::Warning,
+                };
+                out.push(Mismatch {
+                    kind: MismatchKind::TypeMismatch,
+                    severity,
+                    message: format!(
+                        "`{}` nullability drift: backend `{}` vs frontend `{}`",
                         cf.name, p.detail, cf.detail
                     ),
                     producer: Some(p.node_ref()),
@@ -266,12 +300,37 @@ fn check_fields(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
                 // Type check against Prisma column
                 let a = CanonicalType::from_lang("prisma", &pc.detail);
                 let b = CanonicalType::from_lang(&cf.lang, &cf.detail);
+                let backend_null = Nullability::from_type_annotation("prisma", &pc.detail);
+                let frontend_null = Nullability::from_type_annotation(&cf.lang, &cf.detail);
+                let nullability_issue =
+                    NullabilitySeverity::from_nullability(backend_null, frontend_null);
                 if a != CanonicalType::Unknown && b != CanonicalType::Unknown && a != b {
+                    let severity = nullability_issue
+                        .map(|s| match s {
+                            NullabilitySeverity::Breaking => Severity::Error,
+                            NullabilitySeverity::Warning => Severity::Warning,
+                        })
+                        .unwrap_or(Severity::Warning);
                     out.push(Mismatch {
                         kind: MismatchKind::TypeMismatch,
-                        severity: Severity::Warning,
+                        severity,
                         message: format!(
                             "`{}` type drift: Prisma `{}` vs frontend `{}`",
+                            cf.name, pc.detail, cf.detail
+                        ),
+                        producer: Some(pc.node_ref()),
+                        consumer: Some(cf.node_ref()),
+                    });
+                } else if let Some(severity_enum) = nullability_issue {
+                    let severity = match severity_enum {
+                        NullabilitySeverity::Breaking => Severity::Error,
+                        NullabilitySeverity::Warning => Severity::Warning,
+                    };
+                    out.push(Mismatch {
+                        kind: MismatchKind::TypeMismatch,
+                        severity,
+                        message: format!(
+                            "`{}` nullability drift: Prisma `{}` vs frontend `{}`",
                             cf.name, pc.detail, cf.detail
                         ),
                         producer: Some(pc.node_ref()),

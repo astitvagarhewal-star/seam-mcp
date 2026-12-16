@@ -21,6 +21,10 @@ static RE_SERIALIZATION_ALIAS: LazyRe =
     LazyRe::new(r#"(?:serialization_)?alias\s*=\s*["']([^"']+)["']"#);
 static RE_ALIAS_GENERATOR: LazyRe =
     LazyRe::new(r#"alias_generator\s*=\s*(?:pydantic\.)?(to_[a-z]+)"#);
+static RE_ORM_TABLE_NAME: LazyRe =
+    LazyRe::new(r#"(?:__tablename__|db_table)\s*=\s*["']([A-Za-z_][A-Za-z0-9_]*)["']"#);
+static RE_ORM_TORTOISE_TABLE: LazyRe =
+    LazyRe::new(r#"(?m)^[ \t]+table\s*=\s*["']([A-Za-z_][A-Za-z0-9_]*)["']"#);
 
 const HTTP_METHODS: [&str; 8] = [
     "get", "post", "put", "delete", "patch", "head", "options", "trace",
@@ -262,4 +266,762 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
             ));
         }
     }
+
+    extract_orm_models(file, text, &language, root, out);
+}
+
+// ---------------------------------------------------------------------------
+// SQLAlchemy 2.0 / legacy, Django ORM, and Tortoise ORM models
+// ---------------------------------------------------------------------------
+
+struct OrmField {
+    column: String,
+    detail: String,
+    line: u32,
+    end_line: u32,
+}
+
+fn extract_orm_models(
+    file: &str,
+    text: &str,
+    language: &tree_sitter::Language,
+    root: tree_sitter::Node,
+    out: &mut Vec<ContractNode>,
+) {
+    let bytes = text.as_bytes();
+    let ignores = IgnoreLines::parse(text);
+    run_query(language, root, bytes, "(class_definition) @c", |class| {
+        let Some(name_node) = class.child_by_field_name("name") else {
+            return;
+        };
+        let class_name = text_of(name_node, bytes);
+        let Some(body) = class.child_by_field_name("body") else {
+            return;
+        };
+        // Start the body slice at the beginning of the body's first line so
+        // indentation-based splitting sees the real leading whitespace.
+        let body_start_line_byte = text[..body.start_byte()]
+            .rfind('\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        if body_start_line_byte >= body.end_byte() {
+            return;
+        }
+        let body_text = &text[body_start_line_byte..body.end_byte()];
+        let first_row = body.start_position().row as u32 + 1;
+        let lines: Vec<&str> = body_text.split('\n').collect();
+        let base_indent = lines
+            .iter()
+            .find(|l| !l.trim().is_empty())
+            .map(|l| l.chars().take_while(|c| *c == ' ' || *c == '\t').count())
+            .unwrap_or(0);
+
+        let mut fields: Vec<OrmField> = Vec::new();
+        let mut current = String::new();
+        let mut depth = 0i32;
+        let mut stmt_start_line = first_row;
+        let mut continuation;
+        for (idx, raw_line) in lines.iter().enumerate() {
+            let line = raw_line.trim_end_matches('\r');
+            let clean = py_strip_comment(line);
+            if current.is_empty() {
+                let trimmed = clean.trim();
+                if trimmed.is_empty() || trimmed.starts_with('@') {
+                    continue;
+                }
+                let indent = clean
+                    .chars()
+                    .take_while(|c| *c == ' ' || *c == '\t')
+                    .count();
+                if indent != base_indent {
+                    continue;
+                }
+                if trimmed.starts_with("class ")
+                    || trimmed.starts_with("def ")
+                    || trimmed.starts_with("async def ")
+                {
+                    continue;
+                }
+                stmt_start_line = first_row + idx as u32;
+                current.push_str(clean.trim_start());
+                depth = py_paren_delta(clean);
+                continuation = clean.trim_end().ends_with('\\');
+            } else {
+                current.push('\n');
+                current.push_str(clean.trim());
+                depth += py_paren_delta(clean);
+                continuation = clean.trim_end().ends_with('\\');
+            }
+            if depth <= 0 && !continuation {
+                let stmt = std::mem::take(&mut current);
+                depth = 0;
+                let end_line = first_row + idx as u32;
+                if let Some(field) = parse_orm_field(&stmt, stmt_start_line, end_line) {
+                    fields.push(field);
+                }
+            }
+        }
+        if !fields.is_empty() {
+            let table = RE_ORM_TABLE_NAME
+                .captures(body_text)
+                .map(|c| group(&c, 1).to_lowercase())
+                .or_else(|| {
+                    RE_ORM_TORTOISE_TABLE
+                        .captures(body_text)
+                        .map(|c| group(&c, 1).to_lowercase())
+                })
+                .unwrap_or_else(|| class_name.to_lowercase());
+            for field in fields {
+                if ignores.is_ignored(field.line) || ignores.is_ignored(field.end_line) {
+                    continue;
+                }
+                out.push(ContractNode::new(
+                    NodeKind::Column,
+                    "python",
+                    file,
+                    field.line,
+                    format!("{table}.{}", field.column),
+                    "present".to_string(),
+                    field.detail,
+                ));
+            }
+        }
+    });
+}
+
+fn py_strip_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b'#' => return &line[..i],
+            _ => i += 1,
+        }
+    }
+    line
+}
+
+fn py_paren_delta(s: &str) -> i32 {
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    depth
+}
+
+fn py_find_top_level(s: &str, needle: u8) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                i += 1;
+            }
+            _ if depth <= 0 && b == needle => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn py_split_top_level(s: &str, delim: u8) -> Vec<String> {
+    let bytes = s.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                i += 1;
+            }
+            _ if depth <= 0 && b == delim => {
+                parts.push(s[start..i].trim().to_string());
+                start = i + 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    parts.push(s[start..].trim().to_string());
+    parts.retain(|p| !p.is_empty());
+    parts
+}
+
+fn py_call_parts(expr: &str) -> Option<(String, String)> {
+    let t = expr.trim();
+    let open = t.find('(')?;
+    let path = t[..open].trim();
+    if path.is_empty()
+        || !path
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+    {
+        return None;
+    }
+    let bytes = t.as_bytes();
+    let mut depth = 0i32;
+    let mut i = open;
+    let mut quote: Option<u8> = None;
+    let mut close = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    let close = close?;
+    if !t[close + 1..].trim().is_empty() {
+        return None;
+    }
+    Some((path.to_string(), t[open + 1..close].to_string()))
+}
+
+fn py_kwarg(args: &str, key: &str) -> Option<String> {
+    for part in py_split_top_level(args, b',') {
+        if let Some(eq) = py_find_top_level(&part, b'=') {
+            if part[..eq].trim() == key {
+                return Some(part[eq + 1..].trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn py_arg_bool(args: &str, key: &str) -> Option<bool> {
+    let v = py_kwarg(args, key)?;
+    match v.trim() {
+        "True" | "true" => Some(true),
+        "False" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn py_arg_string(args: &str, key: &str) -> Option<String> {
+    let v = py_kwarg(args, key)?;
+    py_string_literal_value(&v)
+}
+
+fn py_string_literal_value(token: &str) -> Option<String> {
+    let t = token.trim();
+    let mut saw_prefix = false;
+    let mut quote_at = None;
+    for (i, c) in t.char_indices() {
+        if c == '"' || c == '\'' {
+            quote_at = Some(i);
+            break;
+        }
+        if c.is_ascii_alphabetic() && matches!(c, 'r' | 'b' | 'f' | 'u') {
+            saw_prefix = true;
+            continue;
+        }
+        return None;
+    }
+    let _ = saw_prefix;
+    let idx = quote_at?;
+    if idx > 2 {
+        return None;
+    }
+    Some(strip_py_string(t))
+}
+
+fn py_annotations_split_union(t: &str) -> Vec<String> {
+    py_split_top_level(t, b'|')
+}
+
+fn normalize_python_annotation(ann: &str) -> (String, bool) {
+    let mut t = ann.trim().to_string();
+    let mut nullable = false;
+    loop {
+        let mut changed = false;
+        for prefix in [
+            "Mapped[",
+            "mapped[",
+            "sqlalchemy.orm.Mapped[",
+            "typing.Mapped[",
+            "Optional[",
+            "typing.Optional[",
+        ] {
+            if let Some(inner) = t
+                .strip_prefix(prefix)
+                .and_then(|x| x.strip_suffix(']'))
+                .map(|x| x.trim().to_string())
+            {
+                if prefix.contains("Optional") {
+                    nullable = true;
+                }
+                t = inner;
+                changed = true;
+                break;
+            }
+        }
+        if changed {
+            continue;
+        }
+        for prefix in ["Union[", "typing.Union["] {
+            if let Some(inner) = t
+                .strip_prefix(prefix)
+                .and_then(|x| x.strip_suffix(']'))
+                .map(|x| x.to_string())
+            {
+                let args = py_split_top_level(&inner, b',');
+                if args.iter().any(|a| matches!(a.trim(), "None" | "NoneType")) {
+                    nullable = true;
+                }
+                if let Some(first) = args
+                    .iter()
+                    .find(|a| !matches!(a.trim(), "None" | "NoneType") && !a.trim().is_empty())
+                {
+                    t = first.trim().to_string();
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if changed {
+            continue;
+        }
+        for prefix in ["Annotated[", "typing.Annotated["] {
+            if let Some(inner) = t
+                .strip_prefix(prefix)
+                .and_then(|x| x.strip_suffix(']'))
+                .map(|x| x.to_string())
+            {
+                if let Some(first) = py_split_top_level(&inner, b',').first() {
+                    t = first.trim().to_string();
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let parts = py_annotations_split_union(&t);
+    if parts.len() > 1 {
+        if parts
+            .iter()
+            .any(|p| matches!(p.trim(), "None" | "NoneType"))
+        {
+            nullable = true;
+        }
+        if let Some(first) = parts
+            .iter()
+            .find(|p| !matches!(p.trim(), "None" | "NoneType") && !p.trim().is_empty())
+        {
+            t = first.trim().to_string();
+        }
+    }
+    (map_python_type(&t), nullable)
+}
+
+fn map_python_type(raw: &str) -> String {
+    let t = raw.trim();
+    let root = t.split('[').next().unwrap_or(t).trim();
+    let last = root.rsplit('.').next().unwrap_or(root).trim();
+    match last {
+        "list" | "List" | "Sequence" | "Iterable" | "Set" | "set" | "Tuple" | "tuple" => {
+            "list".to_string()
+        }
+        "dict" | "Dict" | "Mapping" | "MutableMapping" => "dict".to_string(),
+        "str" | "string" | "String" | "Text" | "TEXT" | "VARCHAR" | "varchar" => "str".to_string(),
+        "int" | "integer" | "Integer" | "INTEGER" | "BigInteger" | "SmallInteger" => {
+            "int".to_string()
+        }
+        "float" | "Float" | "FLOAT" | "Decimal" | "Numeric" | "NUMERIC" | "decimal" => {
+            "float".to_string()
+        }
+        "bool" | "boolean" | "Boolean" | "BOOLEAN" => "bool".to_string(),
+        "datetime" | "DateTime" | "TIMESTAMP" | "TIMESTAMPTZ" => "datetime".to_string(),
+        "date" | "Date" | "DATE" => "date".to_string(),
+        "time" | "Time" | "TIME" => "time".to_string(),
+        "UUID" | "Uuid" | "uuid" => "UUID".to_string(),
+        "JSON" | "JSONB" | "Json" | "json" => "dict".to_string(),
+        "bytes" | "bytearray" | "LargeBinary" | "BYTEA" => "str".to_string(),
+        "Any" | "object" | "unknown" => "unknown".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn map_sqlalchemy_type(name: &str) -> Option<&'static str> {
+    match name {
+        "Integer" | "INTEGER" | "int" | "int4" | "BigInteger" | "BIGINT" | "bigint" | "int8"
+        | "SmallInteger" | "SMALLINT" | "smallint" | "int2" => Some("int"),
+        "String" | "VARCHAR" | "varchar" | "CHAR" | "char" | "Text" | "TEXT" | "text"
+        | "Unicode" | "UnicodeText" | "CITEXT" | "LargeBinary" | "BYTEA" | "Enum" => Some("str"),
+        "Boolean" | "BOOLEAN" | "bool" => Some("bool"),
+        "DateTime" | "TIMESTAMP" | "datetime" | "TIMESTAMPTZ" => Some("datetime"),
+        "Date" | "DATE" | "date" => Some("date"),
+        "Time" | "TIME" | "time" => Some("time"),
+        "UUID" | "Uuid" | "uuid" => Some("UUID"),
+        "JSON" | "JSONB" | "json" | "jsonb" => Some("dict"),
+        "Float" | "FLOAT" | "float" | "REAL" | "Numeric" | "NUMERIC" | "numeric" | "DECIMAL"
+        | "Decimal" | "decimal" => Some("float"),
+        "ARRAY" => Some("list"),
+        _ => None,
+    }
+}
+
+fn sqlalchemy_type_from_args(args: &str) -> Option<String> {
+    for part in py_split_top_level(args, b',') {
+        let p = part.trim();
+        if p.is_empty() || py_find_top_level(p, b'=').is_some() {
+            continue;
+        }
+        if py_string_literal_value(p).is_some() {
+            continue;
+        }
+        if p.starts_with('*') {
+            continue;
+        }
+        let root = p.split('(').next().unwrap_or(p).trim();
+        let last = root.rsplit('.').next().unwrap_or(root).trim();
+        if let Some(mapped) = map_sqlalchemy_type(last) {
+            return Some(mapped.to_string());
+        }
+    }
+    None
+}
+
+fn is_django_or_tortoise_field(path: &str, last: &str) -> bool {
+    const KNOWN: [&str; 38] = [
+        "CharField",
+        "TextField",
+        "EmailField",
+        "URLField",
+        "SlugField",
+        "FileField",
+        "ImageField",
+        "FilePathField",
+        "BinaryField",
+        "IntegerField",
+        "BigIntegerField",
+        "SmallIntegerField",
+        "PositiveIntegerField",
+        "PositiveSmallIntegerField",
+        "PositiveBigIntegerField",
+        "AutoField",
+        "BigAutoField",
+        "SmallAutoField",
+        "IntField",
+        "BigIntField",
+        "SmallIntField",
+        "FloatField",
+        "DecimalField",
+        "BooleanField",
+        "DateTimeField",
+        "DatetimeField",
+        "DateField",
+        "TimeField",
+        "UUIDField",
+        "JSONField",
+        "ArrayField",
+        "ForeignKey",
+        "OneToOneField",
+        "ForeignKeyField",
+        "OneToOneFieldInstance",
+        "ForeignKeyFieldInstance",
+        "EnumField",
+        "CharEnumField",
+    ];
+    if KNOWN.contains(&last) {
+        return true;
+    }
+    let qualified = path
+        .split('.')
+        .any(|seg| seg == "models" || seg == "fields");
+    qualified && last.ends_with("Field")
+}
+
+fn django_field_type(last: &str) -> Option<&'static str> {
+    match last {
+        "CharField" | "TextField" | "EmailField" | "URLField" | "SlugField" | "FileField"
+        | "ImageField" | "FilePathField" | "BinaryField" | "EnumField" | "CharEnumField" => {
+            Some("str")
+        }
+        "IntegerField"
+        | "BigIntegerField"
+        | "SmallIntegerField"
+        | "PositiveIntegerField"
+        | "PositiveSmallIntegerField"
+        | "PositiveBigIntegerField"
+        | "AutoField"
+        | "BigAutoField"
+        | "SmallAutoField"
+        | "IntField"
+        | "BigIntField"
+        | "SmallIntField" => Some("int"),
+        "FloatField" | "DecimalField" => Some("float"),
+        "BooleanField" => Some("bool"),
+        "DateTimeField" | "DatetimeField" => Some("datetime"),
+        "DateField" => Some("date"),
+        "TimeField" => Some("time"),
+        "UUIDField" => Some("UUID"),
+        "JSONField" => Some("dict"),
+        "ArrayField" => Some("list"),
+        "ForeignKey"
+        | "OneToOneField"
+        | "ForeignKeyField"
+        | "OneToOneFieldInstance"
+        | "ForeignKeyFieldInstance" => Some("int"),
+        _ => None,
+    }
+}
+
+fn parse_orm_field(stmt: &str, line: u32, end_line: u32) -> Option<OrmField> {
+    let stmt = stmt.trim();
+    if stmt.is_empty() {
+        return None;
+    }
+    let eq = py_find_top_level(stmt, b'=')?;
+    // Reject comparison/compound assignment operators around the `=`.
+    let bytes = stmt.as_bytes();
+    if matches!(
+        bytes.get(eq.wrapping_sub(1)),
+        Some(b'=' | b'!' | b'<' | b'>' | b':')
+    ) {
+        return None;
+    }
+    if matches!(bytes.get(eq + 1), Some(b'=')) {
+        return None;
+    }
+    let lhs = stmt[..eq].trim();
+    let rhs = stmt[eq + 1..].trim();
+    if lhs.is_empty() || rhs.is_empty() {
+        return None;
+    }
+    let (name_part, annotation) = match py_find_top_level(lhs, b':') {
+        Some(colon) => (
+            lhs[..colon].trim(),
+            Some(lhs[colon + 1..].trim().to_string()),
+        ),
+        None => (lhs, None),
+    };
+    let attr = name_part.trim();
+    if attr.is_empty()
+        || attr.starts_with("__")
+        || attr == "Meta"
+        || attr == "model_config"
+        || !attr.chars().all(|c| c.is_alphanumeric() || c == '_')
+        || !attr
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+    {
+        return None;
+    }
+    let (path, args) = py_call_parts(rhs)?;
+    let last = path.rsplit('.').next().unwrap_or(path.as_str());
+
+    if last == "Column" || last == "mapped_column" {
+        let explicit_type = sqlalchemy_type_from_args(&args);
+        let (ann_type, ann_nullable) = annotation
+            .as_deref()
+            .map(normalize_python_annotation)
+            .unwrap_or_else(|| ("unknown".to_string(), false));
+        let base = explicit_type.unwrap_or(ann_type);
+        let is_mapped = last == "mapped_column"
+            || annotation
+                .as_deref()
+                .is_some_and(|a| a.contains("Mapped") || a.trim_start().starts_with("Mapped"));
+        let explicit_nullable = py_arg_bool(&args, "nullable");
+        let primary_key = py_arg_bool(&args, "primary_key") == Some(true)
+            || py_arg_bool(&args, "pk") == Some(true);
+        let default_nullable = if is_mapped && annotation.is_some() {
+            ann_nullable
+        } else {
+            true
+        };
+        let mut nullable = explicit_nullable.unwrap_or(default_nullable);
+        if primary_key && explicit_nullable.is_none() {
+            nullable = false;
+        }
+        let column = sqlalchemy_type_from_args(&args)
+            .is_some()
+            .then(|| {
+                py_split_top_level(&args, b',')
+                    .into_iter()
+                    .next()
+                    .and_then(|first| py_string_literal_value(&first))
+            })
+            .flatten()
+            .unwrap_or_else(|| attr.to_string())
+            .to_lowercase();
+        let detail = if base.is_empty() || base == "unknown" {
+            if nullable {
+                "unknown | null".to_string()
+            } else {
+                "unknown".to_string()
+            }
+        } else if nullable {
+            format!("{base} | null")
+        } else {
+            base
+        };
+        return Some(OrmField {
+            column,
+            detail,
+            line,
+            end_line,
+        });
+    }
+
+    if last == "relationship" || last == "ManyToManyField" || last == "ManyToManyFieldInstance" {
+        return None;
+    }
+    if !is_django_or_tortoise_field(&path, last) {
+        return None;
+    }
+    let base = django_field_type(last)?;
+    let mut column = py_arg_string(&args, "db_column")
+        .or_else(|| py_arg_string(&args, "source_field"))
+        .unwrap_or_else(|| {
+            if matches!(
+                last,
+                "ForeignKey"
+                    | "OneToOneField"
+                    | "ForeignKeyField"
+                    | "ForeignKeyFieldInstance"
+                    | "OneToOneFieldInstance"
+            ) {
+                format!("{attr}_id")
+            } else {
+                attr.to_string()
+            }
+        })
+        .to_lowercase();
+    if column.is_empty() {
+        column = attr.to_lowercase();
+    }
+    let primary_key =
+        py_arg_bool(&args, "primary_key") == Some(true) || py_arg_bool(&args, "pk") == Some(true);
+    let nullable = if primary_key {
+        false
+    } else {
+        py_arg_bool(&args, "null").unwrap_or(false)
+    };
+    // `blank=True` is recognized (validation-only, not DB nullable).
+    let _ = py_arg_bool(&args, "blank");
+    let detail = if nullable {
+        format!("{base} | null")
+    } else {
+        base.to_string()
+    };
+    Some(OrmField {
+        column,
+        detail,
+        line,
+        end_line,
+    })
 }
