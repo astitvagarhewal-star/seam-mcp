@@ -2947,3 +2947,548 @@ message Public {
     );
     assert!(nodes.iter().any(|n| n.name == "Public"));
 }
+
+// ---------------------------------------------------------------------------
+// Zod / Valibot runtime schema extractor
+// ---------------------------------------------------------------------------
+
+fn runtime_field<'a>(
+    nodes: &'a [seam_core::ir::ContractNode],
+    name: &str,
+) -> &'a seam_core::ir::ContractNode {
+    nodes
+        .iter()
+        .find(|n| n.kind == NodeKind::JsonField && n.name == name)
+        .unwrap_or_else(|| {
+            panic!(
+                "missing runtime schema node `{name}`; got: {:?}",
+                nodes.iter().map(|n| &n.name).collect::<Vec<_>>()
+            )
+        })
+}
+
+fn assert_absent(nodes: &[seam_core::ir::ContractNode], name: &str) {
+    assert!(
+        !nodes.iter().any(|n| n.name == name),
+        "`{name}` should not be extracted; got: {:?}",
+        nodes.iter().map(|n| &n.name).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn zod_object_scalars_are_extracted() {
+    let src = r##"
+export const UserSchema = z.object({
+  id: z.string(),
+  age: z.number(),
+  active: z.boolean(),
+  big: z.bigint(),
+  born: z.date(),
+  uid: z.uuid(),
+  nickname: z.string().optional(),
+});
+"##;
+    let nodes = extract_file("web/user-schema.ts", src);
+    let schema = runtime_field(&nodes, "UserSchema");
+    assert_eq!(schema.shape, "zod");
+    assert_eq!(runtime_field(&nodes, "UserSchema.id").detail, "string");
+    assert_eq!(runtime_field(&nodes, "UserSchema.age").detail, "number");
+    assert_eq!(runtime_field(&nodes, "UserSchema.active").detail, "boolean");
+    assert_eq!(runtime_field(&nodes, "UserSchema.big").detail, "number");
+    assert_eq!(runtime_field(&nodes, "UserSchema.born").detail, "string");
+    assert_eq!(runtime_field(&nodes, "UserSchema.uid").detail, "string");
+    assert_eq!(
+        runtime_field(&nodes, "UserSchema.nickname").detail,
+        "string | null"
+    );
+}
+
+#[test]
+fn zod_optional_nullable_nullish_and_default() {
+    let src = r##"
+const ItemSchema = z.object({
+  optional: z.string().optional(),
+  nullable: z.number().nullable(),
+  nullish: z.boolean().nullish(),
+  defaulted: z.string().default("x"),
+  combo: z.string().nullable().optional(),
+});
+"##;
+    let nodes = extract_file("item-schema.ts", src);
+    assert_eq!(
+        runtime_field(&nodes, "ItemSchema.optional").detail,
+        "string | null"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "ItemSchema.nullable").detail,
+        "number | null"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "ItemSchema.nullish").detail,
+        "boolean | null"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "ItemSchema.defaulted").detail,
+        "string"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "ItemSchema.combo").detail,
+        "string | null",
+        "nullable + optional must not duplicate the null suffix"
+    );
+}
+
+#[test]
+fn zod_arrays_and_chained_array_modifier() {
+    let src = r##"
+const CollectionSchema = z.object({
+  tags: z.array(z.string()),
+  matrix: z.array(z.array(z.number())),
+  chained: z.string().array(),
+});
+"##;
+    let nodes = extract_file("collection-schema.ts", src);
+    assert_eq!(
+        runtime_field(&nodes, "CollectionSchema.tags").detail,
+        "unknown[]"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "CollectionSchema.matrix").detail,
+        "unknown[]"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "CollectionSchema.chained").detail,
+        "unknown[]"
+    );
+}
+
+#[test]
+fn zod_enum_and_native_enum() {
+    let src = r##"
+enum Status {
+  Pending,
+  Paid,
+}
+
+const PayloadSchema = z.object({
+  status: z.enum(["pending", "paid"]),
+  nativeStatus: z.nativeEnum(Status),
+});
+"##;
+    let nodes = extract_file("payload-schema.ts", src);
+    assert_eq!(
+        runtime_field(&nodes, "PayloadSchema.status").detail,
+        "string"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "PayloadSchema.nativeStatus").detail,
+        "string"
+    );
+}
+
+#[test]
+fn zod_iso_datetime_date_and_uuid() {
+    let src = r##"
+const EventSchema = z.object({
+  createdAt: z.iso.datetime(),
+  day: z.iso.date(),
+  at: z.iso.time(),
+  identifier: z.uuid(),
+});
+"##;
+    let nodes = extract_file("event-schema.ts", src);
+    for field in [
+        "EventSchema.createdAt",
+        "EventSchema.day",
+        "EventSchema.at",
+        "EventSchema.identifier",
+    ] {
+        assert_eq!(runtime_field(&nodes, field).detail, "string", "{field}");
+    }
+}
+
+#[test]
+fn zod_string_variants_and_coercion() {
+    let src = r##"
+const MixedSchema = z.object({
+  email: z.string().email(),
+  link: z.string().url(),
+  legacyUuid: z.string().uuid(),
+  literal: z.literal("fixed"),
+  numberish: z.coerce.number(),
+  boolish: z.coerce.boolean(),
+});
+"##;
+    let nodes = extract_file("mixed-schema.ts", src);
+    for field in [
+        "MixedSchema.email",
+        "MixedSchema.link",
+        "MixedSchema.legacyUuid",
+        "MixedSchema.literal",
+    ] {
+        assert_eq!(runtime_field(&nodes, field).detail, "string", "{field}");
+    }
+    assert_eq!(
+        runtime_field(&nodes, "MixedSchema.numberish").detail,
+        "number"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "MixedSchema.boolish").detail,
+        "boolean"
+    );
+}
+
+#[test]
+fn zod_extend_merges_fields() {
+    let src = r##"
+export const UserSchema = z.object({
+  id: z.string(),
+}).extend({
+  email: z.string(),
+  age: z.number().optional(),
+});
+"##;
+    let nodes = extract_file("user-schema.ts", src);
+    assert_eq!(runtime_field(&nodes, "UserSchema.id").detail, "string");
+    assert_eq!(runtime_field(&nodes, "UserSchema.email").detail, "string");
+    assert_eq!(
+        runtime_field(&nodes, "UserSchema.age").detail,
+        "number | null"
+    );
+}
+
+#[test]
+fn zod_pick_and_omit_filter_fields() {
+    let src = r##"
+const PublicSchema = z.object({
+  id: z.string(),
+  email: z.string(),
+  secret: z.string(),
+}).pick({ id: true, email: true });
+
+const RedactedSchema = z.object({
+  id: z.string(),
+  secret: z.string(),
+}).omit({ secret: true });
+"##;
+    let nodes = extract_file("filtered-schema.ts", src);
+    assert_eq!(runtime_field(&nodes, "PublicSchema.id").detail, "string");
+    assert_eq!(
+        runtime_field(&nodes, "PublicSchema.email").detail,
+        "string"
+    );
+    assert_absent(&nodes, "PublicSchema.secret");
+    assert_eq!(runtime_field(&nodes, "RedactedSchema.id").detail, "string");
+    assert_absent(&nodes, "RedactedSchema.secret");
+}
+
+#[test]
+fn zod_chain_extend_then_pick() {
+    let src = r##"
+export const SummarySchema = z.object({
+  id: z.string(),
+}).extend({
+  email: z.string(),
+}).pick({ email: true });
+"##;
+    let nodes = extract_file("summary-schema.ts", src);
+    assert_absent(&nodes, "SummarySchema.id");
+    assert_eq!(
+        runtime_field(&nodes, "SummarySchema.email").detail,
+        "string"
+    );
+}
+
+#[test]
+fn zod_nested_objects_and_array_objects_become_canonical() {
+    let src = r##"
+const OrderSchema = z.object({
+  address: z.object({ city: z.string() }),
+  lines: z.array(z.object({ sku: z.string(), qty: z.number() })),
+});
+"##;
+    let nodes = extract_file("order-schema.ts", src);
+    assert_eq!(
+        runtime_field(&nodes, "OrderSchema.address").detail,
+        "object"
+    );
+    assert_eq!(runtime_field(&nodes, "OrderSchema.lines").detail, "unknown[]");
+}
+
+#[test]
+fn zod_strict_and_passthrough_chains_keep_fields() {
+    let src = r##"
+const StrictSchema = z.object({ id: z.string() }).strict();
+const LooseSchema = z.object({ id: z.string() }).passthrough();
+"##;
+    let nodes = extract_file("strict-schema.ts", src);
+    assert_eq!(runtime_field(&nodes, "StrictSchema.id").detail, "string");
+    assert_eq!(runtime_field(&nodes, "LooseSchema.id").detail, "string");
+}
+
+#[test]
+fn valibot_object_scalars_are_extracted() {
+    let src = r##"
+const UserSchema = v.object({
+  id: v.string(),
+  age: v.number(),
+  active: v.boolean(),
+  big: v.bigint(),
+  born: v.date(),
+});
+"##;
+    let nodes = extract_file("web/user-schema.ts", src);
+    assert_eq!(runtime_field(&nodes, "UserSchema").shape, "valibot");
+    assert_eq!(runtime_field(&nodes, "UserSchema.id").detail, "string");
+    assert_eq!(runtime_field(&nodes, "UserSchema.age").detail, "number");
+    assert_eq!(runtime_field(&nodes, "UserSchema.active").detail, "boolean");
+    assert_eq!(runtime_field(&nodes, "UserSchema.big").detail, "number");
+    assert_eq!(runtime_field(&nodes, "UserSchema.born").detail, "string");
+}
+
+#[test]
+fn valibot_optional_variants_add_nullability() {
+    let src = r##"
+const PayloadSchema = v.object({
+  optional: v.optional(v.string()),
+  nullable: v.nullable(v.number()),
+  nullish: v.nullish(v.boolean()),
+  undefinedable: v.undefinedable(v.string()),
+});
+"##;
+    let nodes = extract_file("payload-schema.ts", src);
+    assert_eq!(
+        runtime_field(&nodes, "PayloadSchema.optional").detail,
+        "string | null"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "PayloadSchema.nullable").detail,
+        "number | null"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "PayloadSchema.nullish").detail,
+        "boolean | null"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "PayloadSchema.undefinedable").detail,
+        "string | null"
+    );
+}
+
+#[test]
+fn valibot_array_picklist_and_enum() {
+    let src = r##"
+const DataSchema = v.object({
+  tags: v.array(v.string()),
+  status: v.picklist(["pending", "paid"]),
+  nativeStatus: v.enum(Status),
+});
+"##;
+    let nodes = extract_file("data-schema.ts", src);
+    assert_eq!(runtime_field(&nodes, "DataSchema.tags").detail, "unknown[]");
+    assert_eq!(
+        runtime_field(&nodes, "DataSchema.status").detail,
+        "string"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "DataSchema.nativeStatus").detail,
+        "string"
+    );
+}
+
+#[test]
+fn valibot_pipe_modifiers() {
+    let src = r##"
+const ConfigSchema = v.object({
+  email: v.pipe(v.string(), v.email()),
+  count: v.pipe(v.number(), v.minValue(0)),
+  maybe: v.pipe(v.string(), v.optional()),
+  tags: v.pipe(v.array(v.string()), v.minLength(1)),
+});
+"##;
+    let nodes = extract_file("config-schema.ts", src);
+    assert_eq!(runtime_field(&nodes, "ConfigSchema.email").detail, "string");
+    assert_eq!(runtime_field(&nodes, "ConfigSchema.count").detail, "number");
+    assert_eq!(
+        runtime_field(&nodes, "ConfigSchema.maybe").detail,
+        "string | null"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "ConfigSchema.tags").detail,
+        "unknown[]"
+    );
+}
+
+#[test]
+fn valibot_strict_and_loose_objects() {
+    let src = r##"
+const StrictSchema = v.strictObject({
+  id: v.string(),
+});
+
+const LooseSchema = v.looseObject({
+  id: v.string(),
+  extra: v.optional(v.boolean()),
+});
+"##;
+    let nodes = extract_file("strict-schema.ts", src);
+    assert_eq!(runtime_field(&nodes, "StrictSchema.id").detail, "string");
+    assert_eq!(runtime_field(&nodes, "LooseSchema.id").detail, "string");
+    assert_eq!(
+        runtime_field(&nodes, "LooseSchema.extra").detail,
+        "boolean | null"
+    );
+}
+
+#[test]
+fn valibot_partial_marks_all_fields_optional() {
+    let src = r##"
+const PartialUserSchema = v.partial(v.object({
+  id: v.string(),
+  email: v.string(),
+}));
+"##;
+    let nodes = extract_file("partial-schema.ts", src);
+    assert_eq!(
+        runtime_field(&nodes, "PartialUserSchema.id").detail,
+        "string | null"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "PartialUserSchema.email").detail,
+        "string | null"
+    );
+}
+
+#[test]
+fn valibot_pick_and_omit_filter_fields() {
+    let src = r##"
+const PickedSchema = v.pick(v.object({
+  id: v.string(),
+  secret: v.string(),
+}), ["id"]);
+
+const OmittedSchema = v.omit(v.object({
+  id: v.string(),
+  secret: v.string(),
+}), ["secret"]);
+"##;
+    let nodes = extract_file("filtered-schema.ts", src);
+    assert_eq!(runtime_field(&nodes, "PickedSchema.id").detail, "string");
+    assert_absent(&nodes, "PickedSchema.secret");
+    assert_eq!(runtime_field(&nodes, "OmittedSchema.id").detail, "string");
+    assert_absent(&nodes, "OmittedSchema.secret");
+}
+
+#[test]
+fn mixed_interface_and_runtime_schemas_are_both_extracted() {
+    let src = r##"
+export interface UserDTO {
+  id: string;
+  email: string;
+}
+
+export const UserSchema = z.object({
+  id: z.string(),
+  email: z.string(),
+});
+
+export const UserInputSchema = v.object({
+  id: v.string(),
+  email: v.string(),
+});
+"##;
+    let nodes = extract_file("web/user.ts", src);
+    assert_eq!(runtime_field(&nodes, "UserDTO").shape, "interface");
+    assert_eq!(runtime_field(&nodes, "UserDTO.id").detail, "string");
+    assert_eq!(runtime_field(&nodes, "UserSchema").shape, "zod");
+    assert_eq!(runtime_field(&nodes, "UserSchema.id").detail, "string");
+    assert_eq!(runtime_field(&nodes, "UserInputSchema").shape, "valibot");
+    assert_eq!(runtime_field(&nodes, "UserInputSchema.id").detail, "string");
+}
+
+#[test]
+fn runtime_schema_seam_ignore_suppresses_fields() {
+    let src = r##"
+const UserSchema = z.object({
+  id: z.string(),
+  passwordHash: z.string(), // seam-ignore
+  // seam-ignore
+  token: z.string(),
+  email: z.string(),
+});
+"##;
+    let nodes = extract_file("web/private-schema.ts", src);
+    assert!(nodes.iter().any(|n| n.name == "UserSchema.id"));
+    assert!(nodes.iter().any(|n| n.name == "UserSchema.email"));
+    assert_absent(&nodes, "UserSchema.passwordHash");
+    assert_absent(&nodes, "UserSchema.token");
+}
+
+#[test]
+fn runtime_schema_field_line_numbers_are_individual() {
+    let src = r##"
+export const UserSchema = z.object({
+  id: z.string(),
+  email: z.string(),
+});
+"##;
+    let nodes = extract_file("web/user-schema.ts", src);
+    assert_eq!(runtime_field(&nodes, "UserSchema").line, 2);
+    assert_eq!(runtime_field(&nodes, "UserSchema.id").line, 3);
+    assert_eq!(runtime_field(&nodes, "UserSchema.email").line, 4);
+}
+
+#[test]
+fn runtime_schema_comments_inside_object_are_skipped() {
+    let src = r##"
+const UserSchema = z.object({
+  // primary key
+  id: z.string(),
+  /* legacy field */ email: z.string(),
+});
+"##;
+    let nodes = extract_file("web/commented-schema.ts", src);
+    assert_eq!(runtime_field(&nodes, "UserSchema.id").detail, "string");
+    assert_eq!(
+        runtime_field(&nodes, "UserSchema.email").detail,
+        "string"
+    );
+    assert!(
+        !nodes.iter().any(|n| n.name.contains("primary")),
+        "comments must not become schema fields"
+    );
+}
+
+#[test]
+fn runtime_schema_plain_identifier_references_are_preserved() {
+    let src = r##"
+const AddressSchema = z.object({ city: z.string() });
+const UserSchema = z.object({
+  address: AddressSchema,
+  tags: z.array(AddressSchema),
+});
+"##;
+    let nodes = extract_file("web/ref-schema.ts", src);
+    assert_eq!(
+        runtime_field(&nodes, "UserSchema.address").detail,
+        "AddressSchema"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "UserSchema.tags").detail,
+        "unknown[]"
+    );
+}
+
+#[test]
+fn non_schema_declarations_are_ignored() {
+    let src = r##"
+export const total = items.length;
+const handler = () => 1;
+const config = { retries: 3 };
+"##;
+    let nodes = extract_file("web/plain.ts", src);
+    assert!(
+        nodes.iter().all(|n| n.shape != "zod" && n.shape != "valibot"),
+        "ordinary const declarations must not become runtime schemas"
+    );
+}

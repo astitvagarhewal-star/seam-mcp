@@ -13,6 +13,11 @@ static RE_TEMPLATE_SUB: LazyRe = LazyRe::new(r"\$\{[^}]*\}");
 static RE_NEXT_HANDLER: LazyRe = LazyRe::new(
     r"(?m)^\s*export\s+(?:async\s+)?(?:function|const|let)\s+(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\b",
 );
+/// `export const UserSchema = ...` / `const CreateOrder = ...` declarations
+/// that may initialize a Zod or Valibot runtime schema.
+static RE_RUNTIME_DECL: LazyRe = LazyRe::new(
+    r"(?m)^[ \t]*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*",
+);
 
 /// Extractor for `.ts/.tsx/.mts/.cts` (Lang::Ts) and `.js/.jsx/.mjs/.cjs` (Lang::Js).
 pub struct TsExtractor(pub Lang);
@@ -136,6 +141,7 @@ pub fn extract(file: &str, text: &str, lang: Lang, out: &mut Vec<ContractNode>) 
         },
     );
     extract_next_routes(file, text, lang_str, out);
+    extract_runtime_schemas(file, text, lang_str, out);
 }
 
 /// Next.js App Router route handlers: `app/api/orders/[id]/route.ts` exporting
@@ -191,9 +197,632 @@ fn extract_next_routes(file: &str, text: &str, lang: &str, out: &mut Vec<Contrac
     }
 }
 
+// ---------------------------------------------------------------------------
+// Zod / Valibot runtime schemas
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct RuntimeField {
+    name: String,
+    detail: String,
+    line: u32,
+}
+
+struct RuntimeSchema {
+    brand: &'static str,
+    fields: Vec<RuntimeField>,
+}
+
+struct CallArgs {
+    start: usize,
+    end: usize,
+    after: usize,
+}
+
+/// Extract `z.object({...})` / `v.object({...})` schemas assigned to a const.
+/// Fields become `SchemaName.field` JSON nodes; the schema node itself carries
+/// the `zod` / `valibot` brand as its shape.
+fn extract_runtime_schemas(file: &str, text: &str, lang: &str, out: &mut Vec<ContractNode>) {
+    let ignores = IgnoreLines::parse(text);
+    for cap in RE_RUNTIME_DECL.captures_iter(text) {
+        let Some(whole) = cap.get(0) else {
+            continue;
+        };
+        let name = group(&cap, 1).to_string();
+        let line = line_of(text, whole.start());
+        if ignores.is_ignored(line) {
+            continue;
+        }
+        let Some(schema) = parse_runtime_schema(text, whole.end(), &ignores) else {
+            continue;
+        };
+        out.push(ContractNode::new(
+            NodeKind::JsonField,
+            lang,
+            file,
+            line,
+            name.clone(),
+            schema.brand.to_string(),
+            String::new(),
+        ));
+        for field in schema.fields {
+            if ignores.is_ignored(field.line) {
+                continue;
+            }
+            out.push(ContractNode::new(
+                NodeKind::JsonField,
+                lang,
+                file,
+                field.line,
+                format!("{name}.{}", field.name),
+                name.clone(),
+                field.detail,
+            ));
+        }
+    }
+}
+
+/// Parse a schema expression starting at `pos` (just after the `=`). Returns
+/// `None` for ordinary values, so non-validator declarations stay untouched.
+fn parse_runtime_schema(
+    text: &str,
+    pos: usize,
+    ignores: &IgnoreLines,
+) -> Option<RuntimeSchema> {
+    let (path, after_path) = read_callee_path(text, pos)?;
+    let brand = if path.starts_with("z.") {
+        "zod"
+    } else if path.starts_with("v.") {
+        "valibot"
+    } else {
+        return None;
+    };
+    let call = read_call(text, after_path)?;
+    let mut schema = match path.as_str() {
+        "z.object" | "z.strictObject" | "z.looseObject" | "v.object" | "v.strictObject"
+        | "v.looseObject" => {
+            let open = skip_insignificant(text, call.start);
+            let fields = parse_object_fields(text, open, ignores)?;
+            RuntimeSchema { brand, fields }
+        }
+        "v.pipe" => {
+            let ranges = split_ranges(text, call.start, call.end);
+            let (start, _) = *ranges.first()?;
+            let mut schema = parse_runtime_schema(text, start, ignores)?;
+            for (start, end) in ranges.iter().skip(1) {
+                if has_null_modifier(&text[*start..*end]) {
+                    mark_all_optional(&mut schema.fields);
+                }
+            }
+            schema
+        }
+        "v.partial" => {
+            let (start, _) = *split_ranges(text, call.start, call.end).first()?;
+            let mut schema = parse_runtime_schema(text, start, ignores)?;
+            mark_all_optional(&mut schema.fields);
+            schema
+        }
+        "v.pick" | "v.omit" => {
+            let ranges = split_ranges(text, call.start, call.end);
+            let (start, _) = *ranges.first()?;
+            let mut schema = parse_runtime_schema(text, start, ignores)?;
+            if let Some((start, _)) = ranges.get(1) {
+                let keys = keys_in_expr(text, *start);
+                if !keys.is_empty() {
+                    if path == "v.pick" {
+                        schema.fields.retain(|field| keys.contains(&field.name));
+                    } else {
+                        schema.fields.retain(|field| !keys.contains(&field.name));
+                    }
+                }
+            }
+            schema
+        }
+        _ => return None,
+    };
+    apply_runtime_chain(text, call.after, &mut schema, ignores);
+    Some(schema)
+}
+
+/// Apply Zod chain operations (`.extend`, `.pick`, `.omit`, `.partial`) and
+/// ignore type-level modifiers that do not change the field set.
+fn apply_runtime_chain(
+    text: &str,
+    mut pos: usize,
+    schema: &mut RuntimeSchema,
+    ignores: &IgnoreLines,
+) {
+    loop {
+        pos = skip_insignificant(text, pos);
+        if text.as_bytes().get(pos) != Some(&b'.') {
+            break;
+        }
+        let Some((member, after_member)) = read_identifier(text, pos + 1) else {
+            break;
+        };
+        pos = after_member;
+        let call = read_call(text, pos);
+        match member.as_str() {
+            "extend" => {
+                if let Some(call) = &call {
+                    let open = skip_insignificant(text, call.start);
+                    if let Some(extra) = parse_object_fields(text, open, ignores) {
+                        merge_fields(&mut schema.fields, extra);
+                    }
+                }
+            }
+            "pick" | "omit" => {
+                if let Some(call) = &call {
+                    let keys = keys_in_expr(text, call.start);
+                    if !keys.is_empty() {
+                        if member == "pick" {
+                            schema.fields.retain(|field| keys.contains(&field.name));
+                        } else {
+                            schema.fields.retain(|field| !keys.contains(&field.name));
+                        }
+                    }
+                }
+            }
+            "partial" => mark_all_optional(&mut schema.fields),
+            _ => {}
+        }
+        if let Some(call) = call {
+            pos = call.after;
+        }
+    }
+}
+
+fn merge_fields(existing: &mut Vec<RuntimeField>, extra: Vec<RuntimeField>) {
+    for field in extra {
+        if let Some(slot) = existing.iter_mut().find(|old| old.name == field.name) {
+            *slot = field;
+        } else {
+            existing.push(field);
+        }
+    }
+}
+
+fn mark_all_optional(fields: &mut [RuntimeField]) {
+    for field in fields {
+        field.detail = with_null(field.detail.clone());
+    }
+}
+
+fn with_null(detail: String) -> String {
+    if detail.split('|').any(|part| part.trim() == "null") {
+        detail
+    } else {
+        format!("{detail} | null")
+    }
+}
+
+fn has_null_modifier(expr: &str) -> bool {
+    ["v.optional(", "v.nullable(", "v.nullish(", "v.undefinedable("]
+        .iter()
+        .any(|modifier| expr.contains(modifier))
+}
+
+/// Parse a `{ key: validator, ... }` object literal into runtime fields.
+fn parse_object_fields(
+    text: &str,
+    open: usize,
+    ignores: &IgnoreLines,
+) -> Option<Vec<RuntimeField>> {
+    if text.as_bytes().get(open) != Some(&b'{') {
+        return None;
+    }
+    let after = find_matching(text, open)?;
+    let mut fields = Vec::new();
+    for (start, end) in split_ranges(text, open + 1, after - 1) {
+        let key_start = skip_insignificant(text, start);
+        if key_start >= end {
+            continue;
+        }
+        let Some(colon) = find_top_level_colon(text, key_start, end) else {
+            continue;
+        };
+        let key = text[key_start..colon].trim();
+        if key.is_empty() || key.starts_with("...") {
+            continue;
+        }
+        let line = line_of(text, key_start);
+        if ignores.is_ignored(line) {
+            continue;
+        }
+        fields.push(RuntimeField {
+            name: unquote_key(key),
+            detail: classify_validator(&text[colon + 1..end]),
+            line,
+        });
+    }
+    Some(fields)
+}
+
+/// Normalize a validator expression to the canonical IR type spelling.
+fn classify_validator(expr: &str) -> String {
+    let expr = expr.trim();
+    if expr.is_empty() {
+        return "unknown".to_string();
+    }
+    let Some((path, after_path)) = read_callee_path(expr, 0) else {
+        return if is_identifier_path(expr) {
+            expr.to_string()
+        } else {
+            "unknown".to_string()
+        };
+    };
+    let call = read_call(expr, after_path);
+    match path.as_str() {
+        "v.optional" | "v.nullable" | "v.nullish" | "v.undefinedable" => {
+            let inner = call
+                .and_then(|call| first_arg_range(expr, &call))
+                .map(|(start, end)| classify_validator(&expr[start..end]))
+                .unwrap_or_else(|| "unknown".to_string());
+            return with_null(inner);
+        }
+        "v.pipe" => {
+            let Some(call) = call else {
+                return "unknown".to_string();
+            };
+            let ranges = split_ranges(expr, call.start, call.end);
+            let Some((start, end)) = ranges.first().copied() else {
+                return "unknown".to_string();
+            };
+            let mut detail = classify_validator(&expr[start..end]);
+            for (start, end) in ranges.iter().skip(1) {
+                if has_null_modifier(&expr[*start..*end]) {
+                    detail = with_null(detail);
+                }
+            }
+            return detail;
+        }
+        "v.partial" | "v.pick" | "v.omit" => {
+            return call
+                .and_then(|call| first_arg_range(expr, &call))
+                .map(|(start, end)| classify_validator(&expr[start..end]))
+                .unwrap_or_else(|| "unknown".to_string());
+        }
+        _ => {}
+    }
+    let mut detail = match path.as_str() {
+        "z.string" | "z.coerce.string" | "z.uuid" | "z.email" | "z.url" | "z.uri"
+        | "z.iso.datetime" | "z.iso.date" | "z.iso.time" | "z.date" | "z.literal" | "z.enum"
+        | "z.nativeEnum" | "v.string" | "v.picklist" | "v.enum" | "v.date" | "v.isoDate"
+        | "v.isoDateTime" | "v.isoTime" => "string".to_string(),
+        "z.number" | "z.coerce.number" | "z.bigint" | "v.number" | "v.bigint" => {
+            "number".to_string()
+        }
+        "z.boolean" | "z.coerce.boolean" | "v.boolean" => "boolean".to_string(),
+        "z.array" | "v.array" => "unknown[]".to_string(),
+        "z.object" | "z.strictObject" | "z.looseObject" | "z.record" | "v.object"
+        | "v.strictObject" | "v.looseObject" | "v.record" => "object".to_string(),
+        "z.any" | "z.unknown" | "v.any" | "v.unknown" => "unknown".to_string(),
+        _ => {
+            if path.starts_with("z.") || path.starts_with("v.") {
+                "unknown".to_string()
+            } else {
+                path
+            }
+        }
+    };
+    if let Some(call) = call {
+        let mut pos = call.after;
+        loop {
+            pos = skip_insignificant(expr, pos);
+            if expr.as_bytes().get(pos) != Some(&b'.') {
+                break;
+            }
+            let Some((member, after_member)) = read_identifier(expr, pos + 1) else {
+                break;
+            };
+            pos = after_member;
+            let member_call = read_call(expr, pos);
+            match member.as_str() {
+                "optional" | "nullable" | "nullish" => detail = with_null(detail),
+                "array" => detail = "unknown[]".to_string(),
+                "or" => {
+                    if let Some(call) = &member_call {
+                        if let Some((start, end)) = first_arg_range(expr, call) {
+                            if expr[start..end].contains("null") {
+                                detail = with_null(detail);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if let Some(call) = member_call {
+                pos = call.after;
+            }
+        }
+    }
+    detail
+}
+
+fn first_arg_range(expr: &str, call: &CallArgs) -> Option<(usize, usize)> {
+    split_ranges(expr, call.start, call.end).first().copied()
+}
+
+/// Keys of a Zod `pick`/`omit` object (`{ id: true }`) or a Valibot key list
+/// (`["id", "name"]`).
+fn keys_in_expr(text: &str, start: usize) -> Vec<String> {
+    let pos = skip_insignificant(text, start);
+    match text.as_bytes().get(pos) {
+        Some(b'{') => {
+            let Some(after) = find_matching(text, pos) else {
+                return Vec::new();
+            };
+            split_ranges(text, pos + 1, after - 1)
+                .into_iter()
+                .filter_map(|(start, end)| {
+                    let colon = find_top_level_colon(text, start, end)?;
+                    Some(unquote_key(text[start..colon].trim()))
+                })
+                .collect()
+        }
+        Some(b'[') => {
+            let Some(after) = find_matching(text, pos) else {
+                return Vec::new();
+            };
+            split_ranges(text, pos + 1, after - 1)
+                .into_iter()
+                .map(|(start, end)| unquote_key(text[start..end].trim()))
+                .filter(|key| !key.is_empty())
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn unquote_key(key: &str) -> String {
+    let trimmed = key.trim();
+    if trimmed.len() >= 2 {
+        let bytes = trimmed.as_bytes();
+        let first = bytes[0];
+        let last = bytes[trimmed.len() - 1];
+        if (first == b'\'' && last == b'\'') || (first == b'"' && last == b'"') {
+            return trimmed[1..trimmed.len() - 1].to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn is_identifier_path(expr: &str) -> bool {
+    !expr.is_empty()
+        && expr
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))
+}
+
+fn read_callee_path(text: &str, pos: usize) -> Option<(String, usize)> {
+    let (first, mut pos) = read_identifier(text, skip_insignificant(text, pos))?;
+    let mut path = first;
+    loop {
+        let dot = skip_insignificant(text, pos);
+        if text.as_bytes().get(dot) != Some(&b'.') {
+            break;
+        }
+        let (segment, next) = read_identifier(text, dot + 1)?;
+        path.push('.');
+        path.push_str(&segment);
+        pos = next;
+    }
+    Some((path, pos))
+}
+
+fn read_identifier(text: &str, pos: usize) -> Option<(String, usize)> {
+    let bytes = text.as_bytes();
+    let mut i = pos;
+    if i >= bytes.len() || !(bytes[i].is_ascii_alphabetic() || matches!(bytes[i], b'_' | b'$')) {
+        return None;
+    }
+    let start = i;
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'$'))
+    {
+        i += 1;
+    }
+    Some((text[start..i].to_string(), i))
+}
+
+fn read_call(text: &str, pos: usize) -> Option<CallArgs> {
+    let open = skip_insignificant(text, pos);
+    if text.as_bytes().get(open) != Some(&b'(') {
+        return None;
+    }
+    let after = find_matching(text, open)?;
+    Some(CallArgs {
+        start: open + 1,
+        end: after - 1,
+        after,
+    })
+}
+
+/// Skip whitespace and `//` / `/* */` comments.
+fn skip_insignificant(text: &str, mut pos: usize) -> usize {
+    let bytes = text.as_bytes();
+    loop {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos + 1 < bytes.len() && bytes[pos] == b'/' && bytes[pos + 1] == b'/' {
+            while pos < bytes.len() && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+            continue;
+        }
+        if pos + 1 < bytes.len() && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+            pos += 2;
+            while pos + 1 < bytes.len() && !(bytes[pos] == b'*' && bytes[pos + 1] == b'/') {
+                pos += 1;
+            }
+            pos = (pos + 2).min(bytes.len());
+            continue;
+        }
+        return pos;
+    }
+}
+
+/// Find the end (just past the closing delimiter) of a balanced `()`, `[]`, or
+/// `{}` group, skipping strings and comments.
+fn find_matching(text: &str, open: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let close = match bytes.get(open)? {
+        b'(' => b')',
+        b'[' => b']',
+        b'{' => b'}',
+        _ => return None,
+    };
+    let mut depth = 0i32;
+    let mut i = open;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' | b'`' => i = skip_quoted(text, i),
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            byte if byte == bytes[open] => {
+                depth += 1;
+                i += 1;
+            }
+            byte if byte == close => {
+                depth -= 1;
+                if depth <= 0 {
+                    return Some(i + 1);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn skip_quoted(text: &str, pos: usize) -> usize {
+    let bytes = text.as_bytes();
+    let quote = bytes[pos];
+    let mut i = pos + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// Split `[start, end)` at top-level commas, trimming whitespace and skipping
+/// strings/comments. Nested brackets in validator/default expressions stay
+/// inside one segment.
+fn split_ranges(text: &str, start: usize, end: usize) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut ranges = Vec::new();
+    let mut depth = 0i32;
+    let mut segment = start;
+    let mut i = start;
+    while i < end {
+        match bytes[i] {
+            b'"' | b'\'' | b'`' => i = skip_quoted(text, i).min(end),
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < end && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < end && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(end);
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                i += 1;
+            }
+            b',' if depth == 0 => {
+                push_trimmed_range(text, segment, i, &mut ranges);
+                i += 1;
+                segment = i;
+            }
+            _ => i += 1,
+        }
+    }
+    push_trimmed_range(text, segment, end, &mut ranges);
+    ranges
+}
+
+fn push_trimmed_range(
+    text: &str,
+    start: usize,
+    end: usize,
+    ranges: &mut Vec<(usize, usize)>,
+) {
+    let mut start = start;
+    let mut end = end.min(text.len());
+    while start < end && text.as_bytes()[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && text.as_bytes()[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    if start < end {
+        ranges.push((start, end));
+    }
+}
+
+fn find_top_level_colon(text: &str, start: usize, end: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut i = start;
+    while i < end {
+        match bytes[i] {
+            b'"' | b'\'' | b'`' => i = skip_quoted(text, i).min(end),
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < end && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < end && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(end);
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                i += 1;
+            }
+            b':' if depth == 0 => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 /// Recursively collect string/template literals under `node`.
-fn collect_strings<'a>(node: Node<'a>, bytes: &[u8], acc: &mut Vec<(Node<'a>, String)>) {
-    if matches!(node.kind(), "string" | "template_string") {
+fn collect_strings<'a>(node: Node<'a>, bytes: &[u8], acc: &mut Vec<(Node<'a>, String)>) {    if matches!(node.kind(), "string" | "template_string") {
         if let Ok(s) = node.utf8_text(bytes) {
             acc.push((
                 node,
