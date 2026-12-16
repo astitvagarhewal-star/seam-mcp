@@ -406,6 +406,43 @@ fn openapi_details_normalize_to_canonical_types() {
 }
 
 #[test]
+fn proto_details_normalize_to_canonical_types() {
+    use seam_core::extract::extract_file;
+    use seam_core::ir::NodeKind;
+
+    let src = r#"
+syntax = "proto3";
+message Order {
+  string id = 1;
+  int64 total_cents = 2;
+  bool paid = 3;
+  google.protobuf.Timestamp created_at = 4;
+  map<string, string> metadata = 5;
+  repeated string tags = 6;
+  Address shipping_address = 7;
+  repeated Line lines = 8;
+}
+"#;
+    let nodes = extract_file("orders.proto", src);
+    let detail = |name: &str| -> &str {
+        &nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::JsonField && n.name == name)
+            .unwrap_or_else(|| panic!("missing {name}"))
+            .detail
+    };
+    let canonical = |name: &str| CanonicalType::from_lang("proto", detail(name));
+    assert_eq!(canonical("Order.id"), CanonicalType::String);
+    assert_eq!(canonical("Order.total_cents"), CanonicalType::Number);
+    assert_eq!(canonical("Order.paid"), CanonicalType::Boolean);
+    assert_eq!(canonical("Order.created_at"), CanonicalType::String);
+    assert_eq!(canonical("Order.metadata"), CanonicalType::Object);
+    assert_eq!(canonical("Order.tags"), CanonicalType::Array);
+    assert_eq!(canonical("Order.lines"), CanonicalType::Array);
+    assert_eq!(canonical("Order.shipping_address"), CanonicalType::Unknown);
+}
+
+#[test]
 fn graphql_details_normalize_to_canonical_types() {
     use seam_core::extract::extract_file;
     use seam_core::ir::NodeKind;

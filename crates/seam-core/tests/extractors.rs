@@ -2948,6 +2948,204 @@ message Public {
     assert!(nodes.iter().any(|n| n.name == "Public"));
 }
 
+#[test]
+fn proto_remaining_well_known_wrappers_are_canonical() {
+    let src = r##"
+syntax = "proto3";
+message Wrapped {
+  google.protobuf.DoubleValue ratio = 1;
+  google.protobuf.FloatValue weight = 2;
+  google.protobuf.UInt32Value count = 3;
+  google.protobuf.UInt64Value total = 4;
+  google.protobuf.BytesValue blob = 5;
+  google.protobuf.FieldMask mask = 6;
+  google.protobuf.Value dynamic = 7;
+  repeated google.protobuf.Timestamp times = 8;
+}
+"##;
+    let nodes = extract_file("wrappers.proto", src);
+    for (field, detail) in [
+        ("Wrapped.ratio", "number"),
+        ("Wrapped.weight", "number"),
+        ("Wrapped.count", "number"),
+        ("Wrapped.total", "number"),
+        ("Wrapped.blob", "string"),
+        ("Wrapped.mask", "string"),
+        ("Wrapped.dynamic", "object"),
+        ("Wrapped.times", "unknown[]"),
+    ] {
+        assert_eq!(proto_field(&nodes, field).detail, detail, "field {field}");
+    }
+}
+
+#[test]
+fn proto_sfixed_and_repeated_scalars_are_canonical() {
+    let src = r##"
+syntax = "proto3";
+message Numbers {
+  sfixed32 a = 1;
+  sfixed64 b = 2;
+  repeated string tags = 3;
+  repeated int32 ids = 4;
+  repeated bool flags = 5;
+  repeated bytes chunks = 6;
+  repeated double scores = 7;
+}
+"##;
+    let nodes = extract_file("numbers.proto", src);
+    assert_eq!(proto_field(&nodes, "Numbers.a").detail, "number");
+    assert_eq!(proto_field(&nodes, "Numbers.b").detail, "number");
+    for field in [
+        "Numbers.tags",
+        "Numbers.ids",
+        "Numbers.flags",
+        "Numbers.chunks",
+        "Numbers.scores",
+    ] {
+        assert_eq!(
+            proto_field(&nodes, field).detail,
+            "unknown[]",
+            "field {field}"
+        );
+    }
+}
+
+#[test]
+fn proto_nested_message_with_map_enum_and_repeated_inner() {
+    let src = r##"
+syntax = "proto3";
+message Catalog {
+  message Product {
+    map<string, ProductVariant> variants = 1;
+    repeated Image images = 2;
+    enum Availability {
+      IN_STOCK = 0;
+      SOLD_OUT = 1;
+    }
+    Availability availability = 3;
+  }
+  repeated Product products = 1;
+}
+"##;
+    let nodes = extract_file("catalog.proto", src);
+    assert_eq!(proto_field(&nodes, "Catalog.Product").shape, "message");
+    assert_eq!(
+        proto_field(&nodes, "Catalog.Product.variants").detail,
+        "object"
+    );
+    assert_eq!(proto_field(&nodes, "Catalog.Product.images").detail, "Image[]");
+    assert_eq!(
+        proto_field(&nodes, "Catalog.Product.Availability").shape,
+        "enum"
+    );
+    assert_eq!(
+        proto_field(&nodes, "Catalog.Product.availability").detail,
+        "Availability"
+    );
+    assert_eq!(proto_field(&nodes, "Catalog.products").detail, "Product[]");
+}
+
+#[test]
+fn proto2_groups_extensions_and_extend_blocks_are_skipped() {
+    let src = r##"
+syntax = "proto2";
+package legacy;
+import "dep.proto";
+
+extend Foo {
+  optional string extra = 100;
+}
+
+message Legacy {
+  extensions 100 to 199;
+  optional group Details = 1 {
+    required string note = 2;
+  }
+  required string id = 3;
+}
+"##;
+    let nodes = extract_file("legacy2.proto", src);
+    let names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+    assert!(names.contains(&"Legacy.id"), "names: {names:?}");
+    assert_eq!(proto_field(&nodes, "Legacy.id").detail, "string");
+    for leaked in ["Foo", "extra", "Details", "note", "extensions"] {
+        assert!(
+            !nodes.iter().any(|n| n.name.contains(leaked)),
+            "`{leaked}` leaked into nodes: {names:?}"
+        );
+    }
+}
+
+#[test]
+fn proto_enum_values_support_seam_ignore() {
+    let src = r##"
+syntax = "proto3";
+enum Visibility {
+  PUBLIC = 0;
+  INTERNAL = 1; // seam-ignore
+  // seam-ignore
+  HIDDEN = 2;
+  ARCHIVED = 3;
+}
+"##;
+    let nodes = extract_file("visibility.proto", src);
+    assert_eq!(
+        proto_field(&nodes, "Visibility").detail,
+        "PUBLIC|INTERNAL|HIDDEN|ARCHIVED"
+    );
+    assert!(nodes.iter().any(|n| n.name == "Visibility.PUBLIC"));
+    assert!(nodes.iter().any(|n| n.name == "Visibility.ARCHIVED"));
+    assert!(!nodes.iter().any(|n| n.name == "Visibility.INTERNAL"));
+    assert!(!nodes.iter().any(|n| n.name == "Visibility.HIDDEN"));
+}
+
+#[test]
+fn proto_oneof_seam_ignore_and_line_numbers() {
+    let src = r##"
+syntax = "proto3";
+message Contact {
+  oneof channel { // seam-ignore
+    string email = 1;
+    string phone = 2;
+  }
+  string id = 3;
+}
+"##;
+    let nodes = extract_file("oneof_ignored.proto", src);
+    assert!(!nodes.iter().any(|n| n.name == "Contact.channel"));
+    assert_eq!(
+        proto_field(&nodes, "Contact.email").line,
+        5,
+        "oneof members keep individual lines"
+    );
+    assert_eq!(proto_field(&nodes, "Contact.id").line, 8);
+}
+
+#[test]
+fn proto_truncated_blocks_do_not_leak_or_panic() {
+    let src = r##"
+syntax = "proto3";
+message Broken {
+  string id = 1;
+  oneof partial {
+    string a = 2;
+message Nested {
+  enum E {
+    A = 0;
+"##;
+    let nodes = extract_file("truncated.proto", src);
+    assert!(nodes.iter().any(|n| n.name == "Broken.id"));
+    assert!(
+        nodes.iter().all(|n| n.kind == NodeKind::JsonField),
+        "malformed input must only produce JSON contract nodes"
+    );
+    assert!(
+        nodes.iter().any(|n| n.name.ends_with("Nested")),
+        "nested message before EOF is still indexed: {:?}",
+        nodes.iter().map(|n| &n.name).collect::<Vec<_>>()
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Zod / Valibot runtime schema extractor
 // ---------------------------------------------------------------------------

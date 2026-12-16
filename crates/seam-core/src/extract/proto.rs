@@ -365,7 +365,13 @@ fn parse_message_body(
                 j = skip_statement(tokens, j + 1);
             }
             "required" | "optional" | "repeated" => {
-                j = parse_field(ctx, tokens, j, Some(kw.as_str()), scope, out);
+                if tokens.get(j + 1).and_then(ident) == Some("group") {
+                    // Proto2 groups are legacy nested records; skip the whole
+                    // grouped body instead of mistaking its brace for a field.
+                    j = skip_block(tokens, j + 1).max(j + 1);
+                } else {
+                    j = parse_field(ctx, tokens, j, Some(kw.as_str()), scope, out);
+                }
             }
             "map" if tokens.get(j + 1).is_some_and(|t| is_punct(t, '<')) => {
                 j = parse_map_field(ctx, tokens, j, scope, out);
