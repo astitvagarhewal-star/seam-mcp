@@ -614,10 +614,12 @@ struct YLine {
     line: u32,
 }
 
+const MAX_YAML_DEPTH: usize = 64;
+
 fn parse_yaml(text: &str) -> Option<Value> {
     let lines = yaml_lines(text);
     let first = lines.first()?;
-    parse_block(&lines, 0, first.indent).map(|(value, _)| value)
+    parse_block(&lines, 0, first.indent, 0).map(|(value, _)| value)
 }
 
 fn yaml_lines(text: &str) -> Vec<YLine> {
@@ -639,13 +641,16 @@ fn yaml_lines(text: &str) -> Vec<YLine> {
     out
 }
 
-fn parse_block(lines: &[YLine], i: usize, indent: usize) -> Option<(Value, usize)> {
+fn parse_block(lines: &[YLine], i: usize, indent: usize, depth: usize) -> Option<(Value, usize)> {
+    if depth > MAX_YAML_DEPTH {
+        return None;
+    }
     let line = lines.get(i)?;
     let indent = line.indent.max(indent);
     if is_list_item(&line.content) {
-        parse_list(lines, i, indent)
+        parse_list(lines, i, indent, depth)
     } else {
-        parse_map(lines, i, indent)
+        parse_map(lines, i, indent, depth)
     }
 }
 
@@ -653,7 +658,7 @@ fn is_list_item(content: &str) -> bool {
     content == "-" || content.starts_with("- ")
 }
 
-fn parse_map(lines: &[YLine], mut i: usize, indent: usize) -> Option<(Value, usize)> {
+fn parse_map(lines: &[YLine], mut i: usize, indent: usize, depth: usize) -> Option<(Value, usize)> {
     let first_line = lines.get(i)?.line;
     let mut entries = Vec::new();
     while i < lines.len() && lines[i].indent == indent && !is_list_item(&lines[i].content) {
@@ -665,7 +670,7 @@ fn parse_map(lines: &[YLine], mut i: usize, indent: usize) -> Option<(Value, usi
             let nested = lines.get(i + 1).map(|next| next.indent);
             if let Some(next_indent) = nested {
                 if next_indent > indent {
-                    let (mut child, next) = parse_block(lines, i + 1, next_indent)?;
+                    let (mut child, next) = parse_block(lines, i + 1, next_indent, depth + 1)?;
                     // Anchor the child to its key line: `seam-ignore` on the key
                     // line (e.g. `passwordHash: # seam-ignore`) must suppress it.
                     child.line = line;
@@ -714,7 +719,12 @@ fn parse_map(lines: &[YLine], mut i: usize, indent: usize) -> Option<(Value, usi
     ))
 }
 
-fn parse_list(lines: &[YLine], mut i: usize, indent: usize) -> Option<(Value, usize)> {
+fn parse_list(
+    lines: &[YLine],
+    mut i: usize,
+    indent: usize,
+    depth: usize,
+) -> Option<(Value, usize)> {
     let first_line = lines.get(i)?.line;
     let mut items = Vec::new();
     while i < lines.len() && lines[i].indent == indent && is_list_item(&lines[i].content) {
@@ -727,7 +737,7 @@ fn parse_list(lines: &[YLine], mut i: usize, indent: usize) -> Option<(Value, us
             let nested = lines.get(i + 1).map(|next| next.indent);
             if let Some(next_indent) = nested {
                 if next_indent > indent {
-                    let (child, next) = parse_block(lines, i + 1, next_indent)?;
+                    let (child, next) = parse_block(lines, i + 1, next_indent, depth + 1)?;
                     items.push(child);
                     i = next;
                     continue;
@@ -753,7 +763,7 @@ fn parse_list(lines: &[YLine], mut i: usize, indent: usize) -> Option<(Value, us
                 synthetic.push(lines[k].clone());
                 k += 1;
             }
-            let (child, _) = parse_block(&synthetic, 0, item_indent)?;
+            let (child, _) = parse_block(&synthetic, 0, item_indent, depth + 1)?;
             items.push(child);
             i = k;
         } else {

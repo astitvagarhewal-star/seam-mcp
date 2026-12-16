@@ -129,7 +129,14 @@ fn tokenize(text: &str) -> Vec<Token> {
                 i += 1;
                 while i < bytes.len() {
                     if bytes[i] == b'\\' {
-                        i += 2;
+                        // Escapes may cover multi-byte UTF-8 characters;
+                        // advance by the escaped character's full width so
+                        // subsequent token starts stay on char boundaries.
+                        i += 1;
+                        if i < bytes.len() {
+                            let len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+                            i += len;
+                        }
                         continue;
                     }
                     if bytes[i] == b'"' {

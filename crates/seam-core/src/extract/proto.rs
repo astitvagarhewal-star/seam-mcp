@@ -95,7 +95,7 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
     while i < tokens.len() {
         match tokens[i].tok {
             Tok::Ident(ref kw) if kw == "message" => {
-                i = parse_message(&ctx, &tokens, i, "", out);
+                i = parse_message(&ctx, &tokens, i, "", out, 0);
             }
             Tok::Ident(ref kw) if kw == "enum" => {
                 i = parse_enum(&ctx, &tokens, i, "", out);
@@ -138,7 +138,14 @@ fn tokenize(text: &str) -> Vec<Token> {
             i += 1;
             while i < bytes.len() {
                 if bytes[i] == b'\\' {
-                    i += 2;
+                    // Escapes can cover a multi-byte UTF-8 character; advance
+                    // to the next char boundary so a later slice can never
+                    // land inside a code point (or panic).
+                    i += 1;
+                    if i < bytes.len() {
+                        let len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+                        i += len;
+                    }
                     continue;
                 }
                 if bytes[i] == quote {
@@ -288,6 +295,7 @@ fn parse_message(
     def: usize,
     parent: &str,
     out: &mut Vec<ContractNode>,
+    depth: usize,
 ) -> usize {
     let Some(name) = tokens.get(def + 1).and_then(ident).map(str::to_string) else {
         return def + 1;
@@ -297,6 +305,10 @@ fn parse_message(
     let Some(open) = find_token(tokens, def + 2, '{') else {
         return def + 2;
     };
+    // Bound recursion so adversarially deep nesting cannot overflow the stack.
+    if depth > 64 {
+        return skip_balanced(tokens, open, '{', '}');
+    }
     if !ctx.ignores.is_ignored(decl_line) {
         out.push(ContractNode::new(
             NodeKind::JsonField,
@@ -308,7 +320,7 @@ fn parse_message(
             String::new(),
         ));
     }
-    parse_message_body(ctx, tokens, open + 1, &full, out)
+    parse_message_body(ctx, tokens, open + 1, &full, out, depth)
 }
 
 fn find_token(tokens: &[Token], mut j: usize, needle: char) -> Option<usize> {
@@ -330,20 +342,21 @@ fn parse_message_body(
     mut j: usize,
     scope: &str,
     out: &mut Vec<ContractNode>,
+    depth: usize,
 ) -> usize {
-    let mut depth = 1i32;
-    while j < tokens.len() && depth > 0 {
+    let mut brace_depth = 1i32;
+    while j < tokens.len() && brace_depth > 0 {
         if is_punct(&tokens[j], '{') {
-            depth += 1;
+            brace_depth += 1;
             j += 1;
             continue;
         }
         if is_punct(&tokens[j], '}') {
-            depth -= 1;
+            brace_depth -= 1;
             j += 1;
             continue;
         }
-        if depth != 1 {
+        if brace_depth != 1 {
             j += 1;
             continue;
         }
@@ -353,7 +366,7 @@ fn parse_message_body(
         };
         match kw.as_str() {
             "message" => {
-                j = parse_message(ctx, tokens, j, scope, out);
+                j = parse_message(ctx, tokens, j, scope, out, depth + 1);
             }
             "enum" => {
                 j = parse_enum(ctx, tokens, j, scope, out);
@@ -365,7 +378,13 @@ fn parse_message_body(
                 j = skip_statement(tokens, j + 1);
             }
             "required" | "optional" | "repeated" => {
-                j = parse_field(ctx, tokens, j, Some(kw.as_str()), scope, out);
+                if tokens.get(j + 1).and_then(ident) == Some("group") {
+                    // Proto2 groups are legacy nested records; skip the whole
+                    // grouped body instead of mistaking its brace for a field.
+                    j = skip_block(tokens, j + 1).max(j + 1);
+                } else {
+                    j = parse_field(ctx, tokens, j, Some(kw.as_str()), scope, out);
+                }
             }
             "map" if tokens.get(j + 1).is_some_and(|t| is_punct(t, '<')) => {
                 j = parse_map_field(ctx, tokens, j, scope, out);
