@@ -378,7 +378,7 @@ fn struct_names_normalize_across_naming_conventions() {
 
 #[test]
 fn optional_nullable_fields_have_nullability_severity() {
-    use seam_core::ir::{ContractNode, MismatchKind, NodeKind, Nullability, NullabilitySeverity, Severity};
+    use seam_core::ir::{Nullability, NullabilitySeverity};
 
     // Test Nullability::from_type_annotation
     assert_eq!(Nullability::from_type_annotation("rust", "Option<i32>"), Nullability::Optional);

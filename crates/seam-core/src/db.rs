@@ -246,7 +246,7 @@ impl Store {
         Ok(())
     }
 
-    /// Walk the whole repo and index every changed file. Returns number changed.
+    /// Walk the whole repo and index every changed file. Returns number of files changed.
     pub fn index_repo(&mut self) -> Result<usize> {
         let files = crate::index::walk_files(&self.root);
         let mut changed = 0;
@@ -263,6 +263,16 @@ impl Store {
             }
         }
         Ok(changed)
+    }
+
+    /// Full incremental index: index all files and purge stale entries.
+    /// This is the recommended entry point for hook execution.
+    /// Returns (files_changed, files_purged).
+    pub fn index_repo_and_purge(&mut self) -> Result<(usize, usize)> {
+        let changed = self.index_repo()?;
+        let current = self.current_files()?;
+        let purged = self.purge_stale_entries(&current)?;
+        Ok((changed, purged))
     }
 
     pub fn all_nodes(&self) -> Result<Vec<ContractNode>> {
@@ -282,5 +292,39 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Returns the set of files currently indexed in the database.
+    /// Used for incremental GC to identify stale entries.
+    pub fn current_files(&self) -> Result<std::collections::HashSet<String>> {
+        let mut stmt = self.conn.prepare("SELECT path FROM files")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let files: std::collections::HashSet<String> = rows.collect::<std::result::Result<Vec<_>, _>>()?
+            .into_iter()
+            .collect();
+        Ok(files)
+    }
+
+    /// Purge nodes and file entries for files no longer present in the workspace.
+    /// Call this after `index_repo` to clean up deleted/renamed files.
+    pub fn purge_stale_entries(&mut self, current: &std::collections::HashSet<String>) -> Result<usize> {
+        let mut purged_files = 0;
+        let mut stmt = self.conn.prepare("SELECT path FROM files")?;
+        let stale_files: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .filter_map(|r| r.ok())
+            .filter(|path| !current.contains(path))
+            .collect();
+
+        for stale in &stale_files {
+            // Delete all nodes for this file
+            self.conn.execute("DELETE FROM nodes WHERE file = ?1", params![stale])?;
+            // Delete the file record
+            self.conn.execute("DELETE FROM files WHERE path = ?1", params![stale])?;
+            purged_files += 1;
+            tracing::debug!(file = stale, "purged stale entry");
+        }
+
+        Ok(purged_files)
     }
 }
