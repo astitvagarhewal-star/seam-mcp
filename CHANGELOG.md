@@ -8,6 +8,17 @@ All notable changes to seam-mcp are documented here. Format follows
 
 ### Changed
 
+- **Cross-layer name normalization:** Struct names from different languages (snake_case, camelCase,
+  PascalCase) now match via `canonical_name()` function, allowing `user_id` (Python/SQL),
+  `userId` (TypeScript), and `UserID` (Go) to be recognized as the same entity. Schema names
+  are canonicalized during matching while field names remain exact (JSON wire format must match).
+- **Nullability severity tiers:** Added `Nullability` enum (Required/Optional) and `NullabilitySeverity`
+  enum (Breaking/Warning) to detect when backend and frontend have different nullability expectations.
+  Backend required + frontend optional → Error (Breaking); backend optional + frontend required →
+  Warning. This catches cases where nullability differences could cause runtime errors.
+- **Incremental index garbage collection:** Added `current_files()` and `purge_stale_entries()` methods
+  to `Store` for identifying and removing nodes from deleted/renamed files. Added `index_repo_and_purge()`
+  convenience method that does full indexing + cleanup in one call.
 - **Production hardening pass** across the workspace:
   - `SeamError` (thiserror) in seam-core replaces `anyhow` + all `unwrap()`/`expect()`/`panic!`
     in library and server paths; MCP tools map it into structured error responses with a
@@ -32,10 +43,18 @@ All notable changes to seam-mcp are documented here. Format follows
 
 ### Added
 
+- **Cross-language nullability detection:** `Nullability` and `NullabilitySeverity` types with
+  `from_type_annotation()` methods to parse language-specific nullability syntax and compute severity
+  tiers for type mismatches.
+- **Incremental GC:** `current_files()` returns indexed file set; `purge_stale_entries()` removes
+  stale nodes/rows for deleted/renamed files.
+- **Performance regression test:** `large_repo_perf_regression` test simulates a 200-file mixed
+  polyglot repo (TS + Rust + SQL + Prisma) to ensure hook execution stays within budget (< 500ms).
 - Tests: `.env` values never persisted/leaked (raw db byte scan), path-escape rejection,
   >1MB skip, concurrent hook+verify without lock errors (`crates/seam-mcp/tests/hardening.rs`);
   `CanonicalType` normalization + extractor registry coverage
-  (`crates/seam-core/tests/canonical_type.rs`).
+  (`crates/seam-core/tests/canonical_type.rs`); cross-layer name normalization tests;
+  nullability severity tier tests; incremental GC tests.
 
 ## [0.1.0] — 2026-12-15
 
