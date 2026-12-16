@@ -141,6 +141,7 @@ pub fn extract(file: &str, text: &str, lang: Lang, out: &mut Vec<ContractNode>) 
     );
     extract_next_routes(file, text, lang_str, out);
     extract_runtime_schemas(file, text, lang_str, out);
+    extract_kysely(file, text, lang_str, &language, root, out);
 }
 
 /// Next.js App Router route handlers: `app/api/orders/[id]/route.ts` exporting
@@ -833,6 +834,451 @@ fn find_top_level_colon(text: &str, start: usize, end: usize) -> Option<usize> {
     None
 }
 
+// ---------------------------------------------------------------------------
+// Drizzle ORM & Kysely database schemas
+// ---------------------------------------------------------------------------
+
+fn unquote_string_literal(token: &str) -> Option<String> {
+    let t = token.trim();
+    let bytes = t.as_bytes();
+    if t.len() >= 2 {
+        let first = bytes[0];
+        let last = bytes[t.len() - 1];
+        if matches!(
+            (first, last),
+            (b'"', b'"') | (b'\'', b'\'') | (b'`', b'`')
+        ) {
+            return Some(t[1..t.len() - 1].to_string());
+        }
+    }
+    None
+}
+
+fn drizzle_builder_type(builder: &str) -> Option<&'static str> {
+    match builder {
+        "serial" | "bigserial" | "smallserial" | "integer" | "int" | "int2" | "int4" | "int8"
+        | "bigint" | "smallint" | "real" | "doublePrecision" | "float4" | "float8"
+        | "numeric" | "decimal" | "money" | "year" => Some("number"),
+        "text" | "varchar" | "char" | "uuid" | "timestamp" | "timestamptz" | "date" | "time"
+        | "bytea" | "blob" | "citext" | "inet" | "cidr" | "macaddr" | "interval" | "xml"
+        | "bit" | "varbit" => Some("string"),
+        "boolean" | "bool" => Some("boolean"),
+        "json" | "jsonb" => Some("object"),
+        _ => None,
+    }
+}
+
+fn skip_generic_args(text: &str, open: usize) -> usize {
+    let bytes = text.as_bytes();
+    if bytes.get(open) != Some(&b'<') {
+        return open;
+    }
+    let mut depth = 0i32;
+    let mut i = open;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' | b'`' => i = skip_quoted(text, i),
+            b'<' => {
+                depth += 1;
+                i += 1;
+            }
+            b'>' => {
+                depth -= 1;
+                i += 1;
+                if depth <= 0 {
+                    return i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    i
+}
+
+/// Parse one Drizzle column definition such as
+/// `varchar("email", { length: 255 }).notNull().default("")`.
+/// Returns `(physical_column_name, canonical_detail)`.
+fn parse_drizzle_column(expr: &str, fallback_key: &str) -> Option<(String, String)> {
+    let expr = expr.trim();
+    let (path, after_path) = read_callee_path(expr, 0)?;
+    let builder = path.rsplit('.').next().unwrap_or(path.as_str());
+    let call = read_call(expr, after_path)?;
+    let col = split_ranges(expr, call.start, call.end)
+        .into_iter()
+        .next()
+        .and_then(|(start, end)| unquote_string_literal(&expr[start..end]))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| fallback_key.to_string())
+        .to_lowercase();
+    let mut base = drizzle_builder_type(builder)
+        .unwrap_or(builder)
+        .to_string();
+    let mut nullable = true;
+    let mut array = false;
+    let mut pos = call.after;
+    loop {
+        pos = skip_insignificant(expr, pos);
+        if expr.as_bytes().get(pos) != Some(&b'.') {
+            break;
+        }
+        let Some((member, after_member)) = read_identifier(expr, pos + 1) else {
+            break;
+        };
+        pos = after_member;
+        let generic_at = skip_insignificant(expr, pos);
+        if expr.as_bytes().get(generic_at) == Some(&b'<') {
+            pos = skip_generic_args(expr, generic_at);
+        }
+        let member_call = read_call(expr, pos);
+        match member.as_str() {
+            "notNull" | "primaryKey" => nullable = false,
+            "array" => array = true,
+            _ => {}
+        }
+        if let Some(call) = member_call {
+            pos = call.after;
+        }
+    }
+    if array {
+        base.push_str("[]");
+    }
+    let detail = if nullable {
+        format!("{base} | null")
+    } else {
+        base
+    };
+    Some((col, detail))
+}
+
+#[derive(Clone)]
+struct KyselyMember {
+    name: String,
+    ty: String,
+    line: u32,
+}
+
+/// Extract Kysely `Database` interface mappings into `Column` producers.
+/// Handles `Generated<T>` and `ColumnType<Select, Insert, Update>` wrappers and
+/// resolves table row interfaces declared in the same file.
+fn extract_kysely(
+    file: &str,
+    text: &str,
+    lang: &str,
+    language: &tree_sitter::Language,
+    root: Node,
+    out: &mut Vec<ContractNode>,
+) {
+    let bytes = text.as_bytes();
+    let ignores = IgnoreLines::parse(text);
+    let mut interfaces: std::collections::HashMap<String, Vec<KyselyMember>> =
+        std::collections::HashMap::new();
+    run_query(language, root, bytes, "(interface_declaration) @i", |n| {
+        let Some(name) = n.child_by_field_name("name").map(|x| text_of(x, bytes)) else {
+            return;
+        };
+        let Some(body) = n.child_by_field_name("body") else {
+            return;
+        };
+        interfaces.insert(name, collect_kysely_members(body, bytes));
+    });
+    run_query(
+        language,
+        root,
+        bytes,
+        "(type_alias_declaration) @t",
+        |n| {
+            let Some(name) = n.child_by_field_name("name").map(|x| text_of(x, bytes)) else {
+                return;
+            };
+            let Some(value) = n.child_by_field_name("value") else {
+                return;
+            };
+            if matches!(value.kind(), "object_type" | "object") {
+                interfaces.insert(name, collect_kysely_members(value, bytes));
+            }
+        },
+    );
+    run_query(language, root, bytes, "(interface_declaration) @i", |n| {
+        let Some(name) = n.child_by_field_name("name").map(|x| text_of(x, bytes)) else {
+            return;
+        };
+        if name != "Database" && name != "DB" {
+            return;
+        }
+        if ignores.is_ignored(n.start_position().row as u32 + 1) {
+            return;
+        }
+        let Some(body) = n.child_by_field_name("body") else {
+            return;
+        };
+        emit_kysely_database(file, lang, body, bytes, &ignores, &interfaces, out);
+    });
+    run_query(
+        language,
+        root,
+        bytes,
+        "(type_alias_declaration) @t",
+        |n| {
+            let Some(name) = n.child_by_field_name("name").map(|x| text_of(x, bytes)) else {
+                return;
+            };
+            if name != "Database" && name != "DB" {
+                return;
+            }
+            if ignores.is_ignored(n.start_position().row as u32 + 1) {
+                return;
+            }
+            let Some(value) = n.child_by_field_name("value") else {
+                return;
+            };
+            let body = if value.kind() == "type_annotation" {
+                value.named_child(0).unwrap_or(value)
+            } else {
+                value
+            };
+            if matches!(body.kind(), "object_type" | "object") {
+                emit_kysely_database(file, lang, body, bytes, &ignores, &interfaces, out);
+            }
+        },
+    );
+}
+
+fn emit_kysely_database(
+    file: &str,
+    lang: &str,
+    body: Node,
+    bytes: &[u8],
+    ignores: &IgnoreLines,
+    interfaces: &std::collections::HashMap<String, Vec<KyselyMember>>,
+    out: &mut Vec<ContractNode>,
+) {
+    let mut cursor = body.walk();
+    for child in body.children(&mut cursor) {
+        if child.kind() != "property_signature" {
+            continue;
+        }
+        let Some(pname) = child.child_by_field_name("name") else {
+            continue;
+        };
+        let table = unquote_key(&text_of(pname, bytes)).to_lowercase();
+        if table.is_empty() {
+            continue;
+        }
+        let prop_line = child.start_position().row as u32 + 1;
+        if ignores.is_ignored(prop_line) {
+            continue;
+        }
+        let Some(ty_node) = child.child_by_field_name("type") else {
+            continue;
+        };
+        let ty_node = if ty_node.kind() == "type_annotation" {
+            ty_node.named_child(0).unwrap_or(ty_node)
+        } else {
+            ty_node
+        };
+        let members: Vec<KyselyMember> = if matches!(ty_node.kind(), "object_type" | "object") {
+            collect_kysely_members(ty_node, bytes)
+        } else {
+            let ty_text = text_of(ty_node, bytes);
+            let base = ty_text
+                .trim_start_matches(':')
+                .trim()
+                .split('|')
+                .next()
+                .unwrap_or("")
+                .trim();
+            interfaces.get(base).cloned().unwrap_or_default()
+        };
+        for member in members {
+            if ignores.is_ignored(member.line) {
+                continue;
+            }
+            let col = member.name.to_lowercase();
+            let detail = normalize_kysely_type(&member.ty);
+            out.push(ContractNode::new(
+                NodeKind::Column,
+                lang,
+                file,
+                member.line,
+                format!("{table}.{col}"),
+                "present".to_string(),
+                detail,
+            ));
+        }
+    }
+}
+
+fn collect_kysely_members(node: Node, bytes: &[u8]) -> Vec<KyselyMember> {
+    let mut members = Vec::new();
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.kind() != "property_signature" {
+            continue;
+        }
+        let name = child
+            .child_by_field_name("name")
+            .map(|n| text_of(n, bytes))
+            .unwrap_or_default();
+        let ty = child
+            .child_by_field_name("type")
+            .map(|n| text_of(n, bytes))
+            .unwrap_or_default();
+        let name = unquote_key(name.trim());
+        let ty = ty.trim_start_matches(':').trim().to_string();
+        if !name.is_empty() && !ty.is_empty() {
+            members.push(KyselyMember {
+                name,
+                ty,
+                line: child.start_position().row as u32 + 1,
+            });
+        }
+    }
+    members
+}
+
+fn split_top_level_pipe(s: &str) -> Vec<String> {
+    let bytes = s.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' | b'`' => i = skip_quoted(s, i),
+            b'<' | b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'>' | b')' | b']' | b'}' => {
+                depth -= 1;
+                i += 1;
+            }
+            b'|' if depth <= 0 => {
+                parts.push(s[start..i].trim().to_string());
+                start = i + 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    parts.push(s[start..].trim().to_string());
+    parts.retain(|part| !part.is_empty());
+    parts
+}
+
+fn split_generic_args(inner: &str) -> Vec<String> {
+    let bytes = inner.as_bytes();
+    let mut args = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' | b'`' => i = skip_quoted(inner, i),
+            b'<' | b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'>' | b')' | b']' | b'}' => {
+                depth -= 1;
+                i += 1;
+            }
+            b',' if depth <= 0 => {
+                args.push(inner[start..i].trim().to_string());
+                start = i + 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    args.push(inner[start..].trim().to_string());
+    args
+}
+
+fn unwrap_kysely_generic<'a>(
+    t: &'a str,
+    names: &[&'static str],
+) -> Option<(&'static str, &'a str)> {
+    let lt = t.find('<')?;
+    if !t.ends_with('>') {
+        return None;
+    }
+    let prefix = t[..lt].trim();
+    let last = prefix.rsplit('.').next().unwrap_or(prefix);
+    let name = names.iter().copied().find(|n| *n == last)?;
+    Some((name, &t[lt + 1..t.len() - 1]))
+}
+
+/// Normalize a Kysely column type annotation to the canonical detail spelling.
+fn normalize_kysely_type(raw: &str) -> String {
+    let t = raw.trim().trim_end_matches(';').trim();
+    if t.is_empty() {
+        return "unknown".to_string();
+    }
+    let parts = split_top_level_pipe(t);
+    let nullable = parts
+        .iter()
+        .any(|p| matches!(p.as_str(), "null" | "undefined" | "void"));
+    let base = parts
+        .iter()
+        .find(|p| !matches!(p.as_str(), "null" | "undefined" | "void") && !p.is_empty())
+        .map(|p| normalize_kysely_base(p))
+        .unwrap_or_else(|| "null".to_string());
+    if nullable && base != "null" {
+        format!("{base} | null")
+    } else {
+        base
+    }
+}
+
+fn normalize_kysely_base(s: &str) -> String {
+    let mut t = s.trim();
+    while t.starts_with('(') && t.ends_with(')') {
+        t = t[1..t.len() - 1].trim();
+    }
+    if let Some((_, inner)) = unwrap_kysely_generic(
+        t,
+        &[
+            "Generated",
+            "GeneratedAlways",
+            "ColumnType",
+            "ColumnTypeOrBuilder",
+        ],
+    ) {
+        let args = split_generic_args(inner);
+        let first = args.first().map(|a| a.trim()).unwrap_or("");
+        return normalize_kysely_type(first);
+    }
+    if let Some((_, inner)) = unwrap_kysely_generic(t, &["Array", "ReadonlyArray"]) {
+        let args = split_generic_args(inner);
+        let first = args.first().map(|a| a.trim()).unwrap_or("");
+        return format!("{}[]", normalize_kysely_type(first));
+    }
+    if let Some((_, inner)) = unwrap_kysely_generic(t, &["Readonly", "Partial", "Required"]) {
+        return normalize_kysely_type(inner);
+    }
+    if let Some(inner) = t.strip_suffix("[]") {
+        return format!("{}[]", normalize_kysely_base(inner.trim()));
+    }
+    if unwrap_kysely_generic(t, &["Record"]).is_some() {
+        return "object".to_string();
+    }
+    if unquote_string_literal(t).is_some() {
+        return "string".to_string();
+    }
+    if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()) {
+        return "number".to_string();
+    }
+    match t {
+        "number" | "bigint" => "number".to_string(),
+        "string" | "Date" | "Buffer" | "Uint8Array" | "URL" => "string".to_string(),
+        "boolean" => "boolean".to_string(),
+        "object" | "Json" | "JSON" | "json" | "JsonObject" | "JsonValue" => "object".to_string(),
+        "null" => "null".to_string(),
+        _ => t.to_string(),
+    }
+}
+
 /// Recursively collect string/template literals under `node`.
 fn collect_strings<'a>(node: Node<'a>, bytes: &[u8], acc: &mut Vec<(Node<'a>, String)>) {
     if matches!(node.kind(), "string" | "template_string") {
@@ -851,23 +1297,6 @@ fn collect_strings<'a>(node: Node<'a>, bytes: &[u8], acc: &mut Vec<(Node<'a>, St
     for child in node.children(&mut cursor) {
         collect_strings(child, bytes, acc);
     }
-}
-
-/// First string literal anywhere under `node`.
-fn first_string(node: Node, bytes: &[u8]) -> Option<String> {
-    if node.kind() == "string" {
-        return node
-            .utf8_text(bytes)
-            .ok()
-            .map(|s| s.trim_matches('"').trim_matches('\'').to_string());
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if let Some(s) = first_string(child, bytes) {
-            return Some(s);
-        }
-    }
-    None
 }
 
 const HTTP_VERBS: [&str; 6] = ["get", "post", "put", "delete", "patch", "head"];
@@ -914,11 +1343,14 @@ fn handle_call(
         return;
     }
 
-    // Drizzle ORM schema: pgTable("users", { id: integer("id"), ... }) -> Column producers
-    if ["pgTable", "mysqlTable", "sqliteTable"]
-        .iter()
-        .any(|t| ftext == *t || ftext.ends_with(&format!(".{t}")))
-    {
+    let fn_last = ftext.rsplit('.').next().unwrap_or(ftext.as_str());
+
+    // Drizzle ORM schema: pgTable("users", { id: serial("id").primaryKey(), ... })
+    if matches!(fn_last, "pgTable" | "mysqlTable" | "sqliteTable") {
+        let ignores = IgnoreLines::parse(text);
+        if ignores.is_ignored(call.start_position().row as u32 + 1) {
+            return;
+        }
         let mut cursor = args.walk();
         let mut kids = args.named_children(&mut cursor);
         let Some(table_node) = kids.next() else {
@@ -927,45 +1359,101 @@ fn handle_call(
         if table_node.kind() != "string" {
             return;
         }
-        let table = table_node
-            .utf8_text(bytes)
-            .ok()
-            .unwrap_or("")
+        let table = text_of(table_node, bytes)
             .trim_matches('"')
             .trim_matches('\'')
             .to_lowercase();
-        if let Some(obj) = kids.next() {
-            if matches!(obj.kind(), "object" | "object_expression") {
-                let mut oc = obj.walk();
-                for pair in obj.children(&mut oc) {
-                    if pair.kind() != "pair" {
-                        continue;
-                    }
-                    let Some(key) = pair.child_by_field_name("key") else {
-                        continue;
-                    };
-                    let key_text = text_of(key, bytes);
-                    let value = pair.child_by_field_name("value");
-                    let col = value
-                        .and_then(|v| first_string(v, bytes))
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| key_text.clone())
-                        .to_lowercase();
-                    let detail = value
-                        .and_then(|v| v.child_by_field_name("function"))
-                        .map(|f| text_of(f, bytes))
-                        .unwrap_or_default();
-                    out.push(ContractNode::new(
-                        NodeKind::Column,
-                        lang,
-                        file,
-                        pair.start_position().row as u32 + 1,
-                        format!("{table}.{col}"),
-                        "present".to_string(),
-                        detail,
-                    ));
-                }
+        if table.is_empty() {
+            return;
+        }
+        let Some(obj) = kids.next() else {
+            return;
+        };
+        if !matches!(obj.kind(), "object" | "object_expression") {
+            return;
+        }
+        let mut oc = obj.walk();
+        for pair in obj.children(&mut oc) {
+            if pair.kind() != "pair" {
+                continue;
             }
+            let pair_line = pair.start_position().row as u32 + 1;
+            if ignores.is_ignored(pair_line) {
+                continue;
+            }
+            let Some(key) = pair.child_by_field_name("key") else {
+                continue;
+            };
+            let key_text = text_of(key, bytes);
+            let raw_key = unquote_key(&key_text);
+            if raw_key.is_empty() || raw_key.starts_with("...") {
+                continue;
+            }
+            let Some(value) = pair.child_by_field_name("value") else {
+                continue;
+            };
+            let expr = &text[value.start_byte()..value.end_byte()];
+            let (col, detail) =
+                parse_drizzle_column(expr, &raw_key).unwrap_or_else(|| (raw_key.to_lowercase(), "unknown".to_string()));
+            out.push(ContractNode::new(
+                NodeKind::Column,
+                lang,
+                file,
+                pair_line,
+                format!("{table}.{col}"),
+                "present".to_string(),
+                detail,
+            ));
+        }
+        return;
+    }
+
+    // Drizzle enum: pgEnum("order_status", ["pending", "paid"])
+    if matches!(fn_last, "pgEnum" | "mysqlEnum") {
+        let ignores = IgnoreLines::parse(text);
+        let line = call.start_position().row as u32 + 1;
+        if ignores.is_ignored(line) {
+            return;
+        }
+        let mut cursor = args.walk();
+        let mut enum_name: Option<String> = None;
+        let mut values: Vec<String> = Vec::new();
+        for child in args.named_children(&mut cursor) {
+            match child.kind() {
+                "string" if enum_name.is_none() => {
+                    enum_name = Some(
+                        text_of(child, bytes)
+                            .trim_matches('"')
+                            .trim_matches('\'')
+                            .to_string(),
+                    );
+                }
+                "array" => {
+                    let mut ac = child.walk();
+                    for item in child.named_children(&mut ac) {
+                        if item.kind() == "string" {
+                            values.push(
+                                text_of(item, bytes)
+                                    .trim_matches('"')
+                                    .trim_matches('\'')
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(name) = enum_name.filter(|n| !n.is_empty()) {
+            out.push(ContractNode::new(
+                NodeKind::JsonField,
+                lang,
+                file,
+                line,
+                name,
+                "pgEnum".to_string(),
+                values.join("|"),
+            ));
         }
         return;
     }

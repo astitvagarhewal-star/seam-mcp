@@ -3946,3 +3946,581 @@ fn multi_format_fixture_extracts_proto_zod_and_valibot() {
     );
     assert_absent(&ts_nodes, "OrderSummarySchema.fraudFingerprint");
 }
+
+// ---------------------------------------------------------------------------
+// Drizzle ORM & Kysely database schema extractor
+// ---------------------------------------------------------------------------
+
+fn column_node<'a>(
+    nodes: &'a [seam_core::ir::ContractNode],
+    name: &str,
+) -> &'a seam_core::ir::ContractNode {
+    nodes
+        .iter()
+        .find(|n| n.kind == NodeKind::Column && n.name == name)
+        .unwrap_or_else(|| {
+            panic!(
+                "missing column `{name}`; got: {:?}",
+                nodes
+                    .iter()
+                    .filter(|n| n.kind == NodeKind::Column)
+                    .map(|n| &n.name)
+                    .collect::<Vec<_>>()
+            )
+        })
+}
+
+fn column_names(nodes: &[seam_core::ir::ContractNode]) -> Vec<&str> {
+    nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Column && n.shape == "present")
+        .map(|n| n.name.as_str())
+        .collect()
+}
+
+#[test]
+fn drizzle_pg_table_columns_and_canonical_types() {
+    let src = r#"
+import { pgTable, serial, integer, bigint, text, varchar, boolean, timestamp, uuid, jsonb, numeric } from "drizzle-orm/pg-core";
+
+export const users = pgTable("users", {
+  id: serial("id").primaryKey(),
+  age: integer("age").notNull(),
+  views: bigint("views", { mode: "number" }),
+  name: text("name"),
+  email: varchar("email", { length: 255 }).notNull(),
+  active: boolean("active").default(true).notNull(),
+  created_at: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  external_id: uuid("external_id").notNull(),
+  metadata: jsonb("metadata").$type<Record<string, unknown>>(),
+  price: numeric("price", { precision: 10, scale: 2 }).notNull(),
+});
+"#;
+    let nodes = extract_file("db/schema.ts", src);
+    assert_eq!(column_node(&nodes, "users.id").detail, "number");
+    assert_eq!(column_node(&nodes, "users.age").detail, "number");
+    assert_eq!(column_node(&nodes, "users.views").detail, "number | null");
+    assert_eq!(column_node(&nodes, "users.name").detail, "string | null");
+    assert_eq!(column_node(&nodes, "users.email").detail, "string");
+    assert_eq!(column_node(&nodes, "users.active").detail, "boolean");
+    assert_eq!(column_node(&nodes, "users.created_at").detail, "string");
+    assert_eq!(column_node(&nodes, "users.external_id").detail, "string");
+    assert_eq!(column_node(&nodes, "users.metadata").detail, "object | null");
+    assert_eq!(column_node(&nodes, "users.price").detail, "number");
+}
+
+#[test]
+fn drizzle_column_defaults_not_null_and_primary_key() {
+    let src = r#"
+export const events = pgTable("events", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  occurred_at: timestamp("occurred_at").defaultNow(),
+  attempts: integer("attempts").default(0).notNull(),
+  code: text("code").default("pending").notNull(),
+});
+"#;
+    let nodes = extract_file("db/events.ts", src);
+    assert_eq!(column_node(&nodes, "events.id").detail, "string");
+    assert_eq!(
+        column_node(&nodes, "events.occurred_at").detail,
+        "string | null"
+    );
+    assert_eq!(column_node(&nodes, "events.attempts").detail, "number");
+    assert_eq!(column_node(&nodes, "events.code").detail, "string");
+}
+
+#[test]
+fn drizzle_mysql_table_columns() {
+    let src = r#"
+import { mysqlTable, serial, int, bigint, varchar, boolean, timestamp, json, decimal } from "drizzle-orm/mysql-core";
+
+export const orders = mysqlTable("orders", {
+  id: serial("id").primaryKey(),
+  quantity: int("quantity").notNull(),
+  total_cents: bigint("total_cents", { mode: "number" }).notNull(),
+  customer_email: varchar("customer_email", { length: 320 }).notNull(),
+  paid: boolean("paid").default(false).notNull(),
+  placed_at: timestamp("placed_at").notNull(),
+  payload: json("payload"),
+  discount: decimal("discount", { precision: 8, scale: 2 }),
+});
+"#;
+    let nodes = extract_file("db/mysql-schema.ts", src);
+    assert_eq!(column_node(&nodes, "orders.id").detail, "number");
+    assert_eq!(column_node(&nodes, "orders.quantity").detail, "number");
+    assert_eq!(column_node(&nodes, "orders.total_cents").detail, "number");
+    assert_eq!(column_node(&nodes, "orders.customer_email").detail, "string");
+    assert_eq!(column_node(&nodes, "orders.paid").detail, "boolean");
+    assert_eq!(column_node(&nodes, "orders.placed_at").detail, "string");
+    assert_eq!(column_node(&nodes, "orders.payload").detail, "object | null");
+    assert_eq!(column_node(&nodes, "orders.discount").detail, "number | null");
+}
+
+#[test]
+fn drizzle_sqlite_table_columns() {
+    let src = r#"
+import { sqliteTable, integer, text, blob } from "drizzle-orm/sqlite-core";
+
+export const notes = sqliteTable("notes", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  title: text("title").notNull(),
+  body: text("body"),
+  created_at: integer("created_at", { mode: "timestamp" }).notNull(),
+  raw: blob("raw", { mode: "buffer" }),
+});
+"#;
+    let nodes = extract_file("db/sqlite-schema.ts", src);
+    assert_eq!(column_node(&nodes, "notes.id").detail, "number");
+    assert_eq!(column_node(&nodes, "notes.title").detail, "string");
+    assert_eq!(column_node(&nodes, "notes.body").detail, "string | null");
+    assert_eq!(column_node(&nodes, "notes.created_at").detail, "number");
+    assert_eq!(column_node(&nodes, "notes.raw").detail, "string | null");
+}
+
+#[test]
+fn drizzle_explicit_column_name_overrides_object_key() {
+    let src = r#"
+export const profiles = pgTable("profiles", {
+  userId: uuid("user_id").primaryKey(),
+  displayName: varchar("display_name", { length: 100 }).notNull(),
+  avatarUrl: text("avatar_url"),
+});
+"#;
+    let nodes = extract_file("db/profiles.ts", src);
+    assert!(column_names(&nodes).contains(&"profiles.user_id"));
+    assert!(column_names(&nodes).contains(&"profiles.display_name"));
+    assert!(column_names(&nodes).contains(&"profiles.avatar_url"));
+    assert!(!column_names(&nodes).contains(&"profiles.userid"));
+}
+
+#[test]
+fn drizzle_key_fallback_when_builder_has_no_name_arg() {
+    let src = r#"
+export const counters = pgTable("counters", {
+  id: integer().primaryKey(),
+  hits: bigint().notNull().default(0),
+});
+"#;
+    let nodes = extract_file("db/counters.ts", src);
+    assert_eq!(column_node(&nodes, "counters.id").detail, "number");
+    assert_eq!(column_node(&nodes, "counters.hits").detail, "number");
+}
+
+#[test]
+fn drizzle_references_unique_and_check_chains_keep_columns() {
+    let src = r#"
+export const orderLines = pgTable("order_lines", {
+  id: serial("id").primaryKey(),
+  order_id: uuid("order_id").notNull().references(() => orders.id, { onDelete: "cascade" }),
+  sku: text("sku").notNull().unique(),
+  quantity: integer("quantity").notNull().check(sql`quantity > 0`),
+  discount: numeric("discount").notNull().default("0"),
+});
+"#;
+    let nodes = extract_file("db/order-lines.ts", src);
+    assert_eq!(column_node(&nodes, "order_lines.id").detail, "number");
+    assert_eq!(column_node(&nodes, "order_lines.order_id").detail, "string");
+    assert_eq!(column_node(&nodes, "order_lines.sku").detail, "string");
+    assert_eq!(column_node(&nodes, "order_lines.quantity").detail, "number");
+    assert_eq!(column_node(&nodes, "order_lines.discount").detail, "number");
+}
+
+#[test]
+fn drizzle_array_columns_extract_as_arrays() {
+    let src = r#"
+export const posts = pgTable("posts", {
+  id: serial("id").primaryKey(),
+  tags: text("tags").array().notNull(),
+  scores: integer("scores").array().default([]),
+});
+"#;
+    let nodes = extract_file("db/posts.ts", src);
+    assert_eq!(column_node(&nodes, "posts.tags").detail, "string[]");
+    assert_eq!(
+        column_node(&nodes, "posts.scores").detail,
+        "number[] | null"
+    );
+}
+
+#[test]
+fn drizzle_pg_enum_extracts_name_and_values() {
+    let src = r#"
+export const orderStatusEnum = pgEnum("order_status", ["pending", "paid", "shipped"]);
+"#;
+    let nodes = extract_file("db/enums.ts", src);
+    let e = runtime_field(&nodes, "order_status");
+    assert_eq!(e.shape, "pgEnum");
+    assert_eq!(e.detail, "pending|paid|shipped");
+}
+
+#[test]
+fn drizzle_mysql_enum_extracts_values() {
+    let src = r#"
+export const roleEnum = mysqlEnum("role", ["admin", "editor", "viewer"]);
+"#;
+    let nodes = extract_file("db/mysql-enums.ts", src);
+    let e = runtime_field(&nodes, "role");
+    assert_eq!(e.shape, "pgEnum");
+    assert_eq!(e.detail, "admin|editor|viewer");
+}
+
+#[test]
+fn drizzle_pg_enum_supports_seam_ignore() {
+    let src = r#"
+// seam-ignore
+export const internalEnum = pgEnum("internal_state", ["a", "b"]);
+export const publicEnum = pgEnum("public_state", ["open", "closed"]);
+"#;
+    let nodes = extract_file("db/enums.ts", src);
+    assert_absent(&nodes, "internal_state");
+    assert_eq!(
+        runtime_field(&nodes, "public_state").detail,
+        "open|closed"
+    );
+}
+
+#[test]
+fn drizzle_columns_support_seam_ignore() {
+    let src = r#"
+export const users = pgTable("users", {
+  id: serial("id").primaryKey(),
+  password_hash: text("password_hash").notNull(), // seam-ignore
+  // seam-ignore
+  internal_token: text("internal_token"),
+  email: text("email").notNull(),
+});
+"#;
+    let nodes = extract_file("db/users.ts", src);
+    assert!(nodes.iter().any(|n| n.name == "users.id"));
+    assert!(nodes.iter().any(|n| n.name == "users.email"));
+    assert_absent(&nodes, "users.password_hash");
+    assert_absent(&nodes, "users.internal_token");
+}
+
+#[test]
+fn drizzle_table_third_arg_indexes_are_ignored() {
+    let src = r#"
+export const users = pgTable("users", {
+  id: serial("id").primaryKey(),
+  email: text("email").notNull(),
+}, (table) => ({
+  emailIdx: uniqueIndex("users_email_idx").on(table.email),
+}));
+"#;
+    let nodes = extract_file("db/indexes.ts", src);
+    let cols = column_names(&nodes);
+    assert!(cols.contains(&"users.id"), "cols: {cols:?}");
+    assert!(cols.contains(&"users.email"), "cols: {cols:?}");
+    assert!(
+        !cols.iter().any(|c| c.contains("emailidx")),
+        "index callback must not become a column: {cols:?}"
+    );
+}
+
+#[test]
+fn drizzle_type_annotation_and_schema_qualified_builders() {
+    let src = r#"
+import * as d from "drizzle-orm/pg-core";
+
+export const accounts = d.pgTable("accounts", {
+  id: d.uuid("id").primaryKey(),
+  settings: d.jsonb("settings").$type<AccountSettings>().notNull(),
+  nickname: d.text("nickname").$type<string>(),
+});
+"#;
+    let nodes = extract_file("db/accounts.ts", src);
+    assert_eq!(column_node(&nodes, "accounts.id").detail, "string");
+    assert_eq!(column_node(&nodes, "accounts.settings").detail, "object");
+    assert_eq!(
+        column_node(&nodes, "accounts.nickname").detail,
+        "string | null"
+    );
+}
+
+#[test]
+fn drizzle_numeric_precision_and_decimal_options() {
+    let src = r#"
+export const prices = pgTable("prices", {
+  id: serial("id").primaryKey(),
+  amount: decimal("amount", { precision: 12, scale: 2 }).notNull(),
+  tax: numeric("tax", { precision: 5, scale: 4 }),
+});
+"#;
+    let nodes = extract_file("db/prices.ts", src);
+    assert_eq!(column_node(&nodes, "prices.amount").detail, "number");
+    assert_eq!(column_node(&nodes, "prices.tax").detail, "number | null");
+}
+
+#[test]
+fn drizzle_multiple_tables_in_one_file() {
+    let src = r#"
+export const users = pgTable("users", {
+  id: serial("id").primaryKey(),
+  email: text("email").notNull(),
+});
+
+export const orders = pgTable("orders", {
+  id: serial("id").primaryKey(),
+  user_id: integer("user_id").notNull(),
+});
+"#;
+    let nodes = extract_file("db/multi.ts", src);
+    let cols = column_names(&nodes);
+    for expected in [
+        "users.id",
+        "users.email",
+        "orders.id",
+        "orders.user_id",
+    ] {
+        assert!(cols.contains(&expected), "missing {expected}: {cols:?}");
+    }
+}
+
+#[test]
+fn drizzle_columns_match_sql_schema_end_to_end() {
+    let sql = r#"
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  email VARCHAR(255) NOT NULL,
+  created_at TIMESTAMP NOT NULL
+);
+"#;
+    let drizzle = r#"
+export const users = pgTable("users", {
+  id: serial("id").primaryKey(),
+  email: varchar("email", { length: 255 }).notNull(),
+  created_at: timestamp("created_at").notNull(),
+});
+"#;
+    let mut nodes = extract_file("db/migrations/001_users.sql", sql);
+    nodes.extend(extract_file("db/schema.ts", drizzle));
+    let sql_cols: Vec<&str> = column_names(&nodes)
+        .into_iter()
+        .filter(|n| n.starts_with("users."))
+        .collect();
+    // Each column appears twice: once from SQL, once from Drizzle.
+    for col in ["users.id", "users.email", "users.created_at"] {
+        assert_eq!(
+            sql_cols.iter().filter(|c| **c == col).count(),
+            2,
+            "expected SQL and Drizzle to agree on {col}: {sql_cols:?}"
+        );
+    }
+    let ts_email = nodes
+        .iter()
+        .find(|n| n.kind == NodeKind::Column && n.name == "users.email" && n.lang == "ts")
+        .expect("drizzle users.email");
+    assert_eq!(ts_email.detail, "string");
+}
+
+#[test]
+fn kysely_database_inline_table_mapping() {
+    let src = r#"
+import { Generated } from "kysely";
+
+export interface Database {
+  users: {
+    id: Generated<number>;
+    email: string;
+  };
+}
+"#;
+    let nodes = extract_file("src/db.ts", src);
+    assert_eq!(column_node(&nodes, "users.id").detail, "number");
+    assert_eq!(column_node(&nodes, "users.email").detail, "string");
+}
+
+#[test]
+fn kysely_database_referenced_row_interface() {
+    let src = r#"
+import { Generated, ColumnType } from "kysely";
+
+interface UsersTable {
+  id: Generated<number>;
+  email: string;
+  display_name: string | null;
+}
+
+interface OrdersTable {
+  id: Generated<number>;
+  user_id: number;
+  total_cents: number;
+}
+
+export interface Database {
+  users: UsersTable;
+  orders: OrdersTable;
+}
+"#;
+    let nodes = extract_file("src/db.ts", src);
+    assert_eq!(column_node(&nodes, "users.id").detail, "number");
+    assert_eq!(column_node(&nodes, "users.email").detail, "string");
+    assert_eq!(
+        column_node(&nodes, "users.display_name").detail,
+        "string | null"
+    );
+    assert_eq!(column_node(&nodes, "orders.user_id").detail, "number");
+    assert_eq!(column_node(&nodes, "orders.total_cents").detail, "number");
+}
+
+#[test]
+fn kysely_generated_and_column_type_wrappers() {
+    let src = r#"
+interface AccountsTable {
+  id: ColumnType<number, never, never>;
+  created_at: ColumnType<Date, string | undefined, never>;
+  updated_at: ColumnType<Date, Date, Date>;
+  note: ColumnType<string | null, string | null, string | null>;
+  token: Generated<string>;
+}
+
+export interface Database {
+  accounts: AccountsTable;
+}
+"#;
+    let nodes = extract_file("src/db.ts", src);
+    assert_eq!(column_node(&nodes, "accounts.id").detail, "number");
+    assert_eq!(column_node(&nodes, "accounts.created_at").detail, "string");
+    assert_eq!(column_node(&nodes, "accounts.updated_at").detail, "string");
+    assert_eq!(column_node(&nodes, "accounts.note").detail, "string | null");
+    assert_eq!(column_node(&nodes, "accounts.token").detail, "string");
+}
+
+#[test]
+fn kysely_nullable_unions_and_arrays() {
+    let src = r#"
+interface PostsTable {
+  id: Generated<number>;
+  title: string;
+  subtitle: string | null | undefined;
+  tags: string[];
+  scores: Array<number>;
+  metadata: Record<string, unknown>;
+  published: boolean | null;
+}
+
+interface Database {
+  posts: PostsTable;
+}
+"#;
+    let nodes = extract_file("src/db.ts", src);
+    assert_eq!(column_node(&nodes, "posts.title").detail, "string");
+    assert_eq!(
+        column_node(&nodes, "posts.subtitle").detail,
+        "string | null"
+    );
+    assert_eq!(column_node(&nodes, "posts.tags").detail, "string[]");
+    assert_eq!(column_node(&nodes, "posts.scores").detail, "number[]");
+    assert_eq!(column_node(&nodes, "posts.metadata").detail, "object");
+    assert_eq!(
+        column_node(&nodes, "posts.published").detail,
+        "boolean | null"
+    );
+}
+
+#[test]
+fn kysely_type_alias_database_mapping() {
+    let src = r#"
+type Database = {
+  sessions: {
+    id: Generated<string>;
+    expires_at: Date;
+  };
+};
+"#;
+    let nodes = extract_file("src/db.ts", src);
+    assert_eq!(column_node(&nodes, "sessions.id").detail, "string");
+    assert_eq!(column_node(&nodes, "sessions.expires_at").detail, "string");
+}
+
+#[test]
+fn kysely_seam_ignore_suppresses_table_and_column() {
+    let src = r#"
+interface Database {
+  // seam-ignore
+  internal_audit: {
+    id: Generated<number>;
+  };
+  users: {
+    id: Generated<number>;
+    password_hash: string; // seam-ignore
+    // seam-ignore
+    reset_token: string;
+    email: string;
+  };
+}
+"#;
+    let nodes = extract_file("src/db.ts", src);
+    assert_absent(&nodes, "internal_audit.id");
+    assert_eq!(column_node(&nodes, "users.id").detail, "number");
+    assert_eq!(column_node(&nodes, "users.email").detail, "string");
+    assert_absent(&nodes, "users.password_hash");
+    assert_absent(&nodes, "users.reset_token");
+}
+
+#[test]
+fn kysely_multiple_tables_and_line_numbers() {
+    let src = r#"
+interface Database {
+  users: {
+    id: Generated<number>;
+    email: string;
+  };
+}
+"#;
+    let nodes = extract_file("src/db.ts", src);
+    assert_eq!(column_node(&nodes, "users.id").line, 4);
+    assert_eq!(column_node(&nodes, "users.email").line, 5);
+}
+
+#[test]
+fn drizzle_and_kysely_pair_cleanly_with_sql_schema() {
+    let sql = r#"
+CREATE TABLE orders (
+  id SERIAL PRIMARY KEY,
+  user_id INTEGER NOT NULL,
+  total_cents BIGINT NOT NULL
+);
+"#;
+    let drizzle = r#"
+export const orders = pgTable("orders", {
+  id: serial("id").primaryKey(),
+  user_id: integer("user_id").notNull(),
+  total_cents: bigint("total_cents", { mode: "number" }).notNull(),
+});
+"#;
+    let kysely = r#"
+interface OrdersTable {
+  id: Generated<number>;
+  user_id: number;
+  total_cents: number;
+}
+export interface Database {
+  orders: OrdersTable;
+}
+"#;
+    let mut nodes = extract_file("migrations/001.sql", sql);
+    nodes.extend(extract_file("drizzle/schema.ts", drizzle));
+    nodes.extend(extract_file("kysely/db.ts", kysely));
+    let cols = column_names(&nodes);
+    for expected in ["orders.id", "orders.user_id", "orders.total_cents"] {
+        assert_eq!(
+            cols.iter().filter(|c| **c == expected).count(),
+            3,
+            "SQL + Drizzle + Kysely should all define {expected}: {cols:?}"
+        );
+    }
+    for node in nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Column && n.lang == "ts")
+    {
+        let canonical = seam_core::ir::CanonicalType::from_lang("ts", &node.detail);
+        assert_ne!(
+            canonical,
+            seam_core::ir::CanonicalType::Unknown,
+            "ts column {} has canonical detail `{}`",
+            node.name,
+            node.detail
+        );
+    }
+}
