@@ -362,3 +362,136 @@ fn mcp_stdio_tools_list_and_call() {
     );
     assert!(got_trace, "tools/call trace_seam did not return the route");
 }
+
+// ---------- Cross-layer Name & Type Normalization Tests ----------
+
+#[test]
+fn struct_names_normalize_across_naming_conventions() {
+    use seam_core::ir::canonical_name;
+
+    // Test canonical name function directly
+    assert_eq!(canonical_name("user_id"), "user_id");
+    assert_eq!(canonical_name("userId"), "user_id");
+    assert_eq!(canonical_name("UserID"), "user_id");
+    assert_eq!(canonical_name("user-id"), "user_id");
+}
+
+#[test]
+fn optional_nullable_fields_have_nullability_severity() {
+    use seam_core::ir::{Nullability, NullabilitySeverity};
+
+    // Test Nullability::from_type_annotation
+    assert_eq!(Nullability::from_type_annotation("rust", "Option<i32>"), Nullability::Optional);
+    assert_eq!(Nullability::from_type_annotation("rust", "i32"), Nullability::Required);
+    assert_eq!(Nullability::from_type_annotation("typescript", "number | null"), Nullability::Optional);
+    assert_eq!(Nullability::from_type_annotation("typescript", "number"), Nullability::Required);
+    assert_eq!(Nullability::from_type_annotation("python", "Optional[int]"), Nullability::Optional);
+    assert_eq!(Nullability::from_type_annotation("python", "int"), Nullability::Required);
+    assert_eq!(Nullability::from_type_annotation("go", "*int"), Nullability::Optional);
+    assert_eq!(Nullability::from_type_annotation("go", "int"), Nullability::Required);
+    assert_eq!(Nullability::from_type_annotation("sql", "INTEGER NOT NULL"), Nullability::Required);
+    assert_eq!(Nullability::from_type_annotation("sql", "INTEGER"), Nullability::Optional);
+
+    // Test NullabilitySeverity for Backend Optional, Frontend Required (Warning)
+    let severity = NullabilitySeverity::from_nullability(Nullability::Optional, Nullability::Required);
+    assert_eq!(severity, Some(NullabilitySeverity::Warning));
+
+    // Test NullabilitySeverity for Backend Required, Frontend Optional (Breaking)
+    let severity = NullabilitySeverity::from_nullability(Nullability::Required, Nullability::Optional);
+    assert_eq!(severity, Some(NullabilitySeverity::Breaking));
+
+    // Test NullabilitySeverity for same nullability (None)
+    let severity = NullabilitySeverity::from_nullability(Nullability::Required, Nullability::Required);
+    assert_eq!(severity, None);
+}
+
+#[test]
+fn nullable_field_mismatch_is_warning_or_error() {
+    use seam_core::ir::{ContractNode, MismatchKind, NodeKind, Severity};
+
+    // Helper for creating struct nodes (no '.' in name)
+    let struct_node = |lang: &str, name: &str| {
+        ContractNode::new(NodeKind::JsonField, lang, "f", 1, name.to_string(), String::new(), String::new())
+    };
+
+    // Helper for creating field nodes (has '.' in name)
+    let field_node = |lang: &str, name: &str, shape: &str, detail: &str| {
+        ContractNode::new(NodeKind::JsonField, lang, "f", 1, name.to_string(), shape.to_string(), detail.to_string())
+    };
+
+    // Backend (Rust): struct has `optValue: Option<i32>` (optional)
+    // Frontend (TS): expects `optValue: number` (required) -> Warning
+    // The field names match exactly (same wire format), but nullability differs
+    let nodes_warning = vec![
+        struct_node("rust", "Response"),                         // struct node (no dot)
+        field_node("rust", "Response.optValue", "Response", "Option<i32>"), // optional on backend
+        struct_node("ts", "Response"),                           // struct node (no dot)
+        field_node("ts", "Response.optValue", "Response", "number"),       // required on frontend
+    ];
+    let mm = diff::verify(&nodes_warning);
+    // Field names match exactly, types are both Number
+    // Backend is Optional, Frontend is Required -> Warning (defensive on backend side)
+    let type_mismatches: Vec<_> = mm.iter().filter(|m| m.kind == MismatchKind::TypeMismatch).collect();
+    assert!(
+        type_mismatches.iter().any(|m| m.severity == Severity::Warning),
+        "Backend optional, frontend required should be Warning, got {:?}",
+        type_mismatches
+    );
+
+    // Backend (Rust): struct has `val: i32` (required)
+    // Frontend (TS): expects `val: number | null` (optional) -> Breaking!
+    // The field names match exactly, but frontend is more defensive
+    let nodes_breaking = vec![
+        struct_node("rust", "Response"),                        // struct node (no dot)
+        field_node("rust", "Response.val", "Response", "i32"),        // required on backend
+        struct_node("ts", "Response"),                            // struct node (no dot)
+        field_node("ts", "Response.val", "Response", "number | null"), // optional on frontend
+    ];
+    let mm = diff::verify(&nodes_breaking);
+    let type_mismatches: Vec<_> = mm.iter().filter(|m| m.kind == MismatchKind::TypeMismatch).collect();
+    // Backend required, frontend optional -> Breaking (Error)
+    for m in &type_mismatches {
+        assert_eq!(m.severity, Severity::Error, "Should be Breaking (Error) severity");
+    }
+}
+
+#[test]
+fn column_nullability_sql_vs_orm() {
+    use seam_core::ir::{ContractNode, MismatchKind, NodeKind};
+
+    // Test SQL column with NULL vs NOT NULL
+    // Column defined as NOT NULL should match field that doesn't allow null
+    // Column defined as NULL should match field that allows null
+
+    // Create Column node (producer)
+    let col = ContractNode::new(NodeKind::Column, "sql", "migrations/001.sql", 1, "users.email".to_string(), "users".to_string(), "VARCHAR NULL".to_string());
+
+    // Create SqlRef node (consumer)
+    let ref_node = ContractNode::new(NodeKind::SqlRef, "sql", "app/db.rs", 1, "users.email".to_string(), "users".to_string(), "String?".to_string());
+
+    let nodes = vec![col, ref_node];
+    let mm = diff::verify(&nodes);
+    // Should NOT have SchemaColumnDrift since both are compatible
+    assert!(
+        !mm.iter().any(|m| m.kind == MismatchKind::SchemaColumnDrift),
+        "NULL column with nullable ref should not drift, got {:?}",
+        mm
+    );
+}
+
+#[test]
+fn prisma_optional_column_matches_nullable_sql() {
+    use seam_core::ir::{ContractNode, MismatchKind, NodeKind};
+
+    // Prisma `String?` (optional) should match SQL `VARCHAR NULL`
+    let col = ContractNode::new(NodeKind::Column, "sql", "migrations/001.sql", 1, "users.name".to_string(), "users".to_string(), "TEXT NULL".to_string());
+
+    let ref_node = ContractNode::new(NodeKind::SqlRef, "prisma", "app/schema.prisma", 1, "users.name".to_string(), "users".to_string(), "String?".to_string());
+
+    let nodes = vec![col, ref_node];
+    let mm = diff::verify(&nodes);
+
+    // The SqlRef should match the Column without SchemaColumnDrift
+    let drift: Vec<_> = mm.iter().filter(|m| m.kind == MismatchKind::SchemaColumnDrift).collect();
+    assert_eq!(drift.len(), 0, "Column and nullable SqlRef should match: {drift:?}");
+}

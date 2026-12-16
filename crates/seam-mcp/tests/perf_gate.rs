@@ -185,3 +185,125 @@ fn perf_gate() {
         );
     }
 }
+
+/// Generate a mixed polyglot repo for regression testing
+fn generate_mixed_repo(dst: &Path, file_count: usize) {
+    std::fs::create_dir_all(dst).unwrap();
+    std::fs::create_dir_all(dst.join("src")).unwrap();
+    std::fs::create_dir_all(dst.join("routes")).unwrap();
+    std::fs::create_dir_all(dst.join("db")).unwrap();
+    std::fs::create_dir_all(dst.join("schema")).unwrap();
+
+    // Generate some Rust files
+    for i in 0..file_count / 4 {
+        let content = format!(r#"
+pub struct Item{i} {{
+    pub id: u64,
+    pub name: String,
+    pub value: Option<f64>,
+}}
+
+pub fn get_item{i}() -> Item{i} {{
+    Item{i} {{ id: 1, name: "test".to_string(), value: None }}
+}}
+"#);
+        std::fs::write(dst.join("src").join(format!("item_{i}.rs")), content).unwrap();
+    }
+
+    // Generate TypeScript files
+    for i in 0..file_count / 4 {
+        let content = format!(r#"
+export interface Item{i} {{
+    id: number;
+    name: string;
+    value?: number;
+}}
+
+export async function getItem{i}(): Promise<Item{i}> {{
+    const res = await fetch(`/api/items/{i}`);
+    return res.json();
+}}
+
+export async function createItem{i}(data: Partial<Item{i}>): Promise<Item{i}> {{
+    const res = await fetch(`/api/items/{i}`, {{
+        method: 'POST',
+        body: JSON.stringify(data),
+    }});
+    return res.json();
+}}
+"#);
+        std::fs::write(dst.join("routes").join(format!("api_{i}.ts")), content).unwrap();
+    }
+
+    // Generate SQL migration files
+    for i in 0..file_count / 8 {
+        let content = format!(r#"
+CREATE TABLE items_{i} (
+    id SERIAL PRIMARY KEY,
+    name TEXT NOT NULL,
+    value NUMERIC(10,2) NULL,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+
+CREATE INDEX idx_items_{i}_name ON items_{i}(name);
+"#);
+        std::fs::write(dst.join("db").join(format!("{:03}_create_items.sql", i)), content).unwrap();
+    }
+
+    // Generate Prisma schema file
+    let prisma_content = r#"
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+model Item {
+  id        Int      @id @default(autoincrement())
+  name      String
+  value     Float?
+  createdAt DateTime @default(now())
+}
+"#;
+    std::fs::write(dst.join("schema").join("schema.prisma"), prisma_content).unwrap();
+
+    // Generate .env file (placeholder values for testing - not real credentials)
+    let env_content = r#"
+DATABASE_URL=postgresql://test-user:test-pass@localhost:5432/test-db
+API_KEY=test-api-key-12345
+"#;
+    std::fs::write(dst.join(".env"), env_content).unwrap();
+}
+
+#[test]
+fn large_repo_perf_regression() {
+    // Simulate a 200-file mixed polyglot repo
+    let dst = std::env::temp_dir().join(format!("seam-mcp-large-repo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dst);
+
+    generate_mixed_repo(&dst, 200);
+
+    // Index and verify - should complete quickly
+    let t = Instant::now();
+    let _result = Command::new(bin())
+        .args(["verify", "--root"])
+        .arg(&dst)
+        .output();
+
+    let dt = t.elapsed();
+    eprintln!("perf: 200-file repo verify = {dt:?}");
+
+    // Should complete within 500ms for a 200-file repo
+    if GATE {
+        assert!(
+            dt < Duration::from_millis(500),
+            "large repo verify {dt:?} >= 500ms"
+        );
+    }
+
+    // Cleanup
+    let _ = std::fs::remove_dir_all(&dst);
+}

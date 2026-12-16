@@ -127,15 +127,26 @@ fn check_fields(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
         let Some((sname, field)) = cf.name.split_once('.') else {
             continue;
         };
+        // Canonical name matching for struct names: snake_case, camelCase, PascalCase all match
+        // This allows matching `Order` (TypeScript) with `Order` (Rust) even if casing differs
+        let sname_canonical = canonical_name(sname);
         let Some(ps) = structs
             .iter()
-            .find(|s| matches!(s.lang.as_str(), "rust" | "python" | "go") && s.name == sname)
+            .find(|s| matches!(s.lang.as_str(), "rust" | "python" | "go") && canonical_name(&s.name) == sname_canonical)
         else {
             continue;
         };
+
+        // Field names must match exactly for JSON wire format contracts.
+        // If the field is named `totalAmount` in TypeScript and `total_amount` in Rust
+        // (without serde rename), these produce different JSON keys and are a bug.
         let prod = producer_fields
             .iter()
-            .find(|f| f.shape == sname && f.name.split_once('.').map(|(_, w)| w) == Some(field));
+            .find(|f| {
+                let f_field = f.name.split_once('.').map(|(_, w)| w);
+                f.shape == ps.name && f_field == Some(field)
+            });
+
         match prod {
             None => out.push(Mismatch {
                 kind: MismatchKind::FieldRemoved,
@@ -151,12 +162,40 @@ fn check_fields(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
                 // compare canonical types (Option<T>/T|null/*T/SQL NULL already normalized)
                 let a = CanonicalType::from_lang(&p.lang, &p.detail);
                 let b = CanonicalType::from_lang(&cf.lang, &cf.detail);
+
+                // Check nullability severity tier
+                let backend_null = Nullability::from_type_annotation(&p.lang, &p.detail);
+                let frontend_null = Nullability::from_type_annotation(&cf.lang, &cf.detail);
+                let nullability_issue = NullabilitySeverity::from_nullability(backend_null, frontend_null);
+
                 if a != CanonicalType::Unknown && b != CanonicalType::Unknown && a != b {
+                    let severity = nullability_issue
+                        .map(|s| match s {
+                            NullabilitySeverity::Breaking => Severity::Error,
+                            NullabilitySeverity::Warning => Severity::Warning,
+                        })
+                        .unwrap_or(Severity::Warning);
                     out.push(Mismatch {
                         kind: MismatchKind::TypeMismatch,
-                        severity: Severity::Warning,
+                        severity,
                         message: format!(
                             "`{}` type drift: backend `{}` vs frontend `{}`",
+                            cf.name, p.detail, cf.detail
+                        ),
+                        producer: Some(p.node_ref()),
+                        consumer: Some(cf.node_ref()),
+                    });
+                } else if let Some(severity_enum) = nullability_issue {
+                    // Types match but nullability differs
+                    let severity = match severity_enum {
+                        NullabilitySeverity::Breaking => Severity::Error,
+                        NullabilitySeverity::Warning => Severity::Warning,
+                    };
+                    out.push(Mismatch {
+                        kind: MismatchKind::TypeMismatch,
+                        severity,
+                        message: format!(
+                            "`{}` nullability drift: backend `{}` vs frontend `{}`",
                             cf.name, p.detail, cf.detail
                         ),
                         producer: Some(p.node_ref()),
