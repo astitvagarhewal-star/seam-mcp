@@ -3425,6 +3425,158 @@ const LooseSchema = z.object({ id: z.string() }).passthrough();
 }
 
 #[test]
+fn zod_merge_inline_and_referenced_schemas() {
+    let src = r##"
+const BaseSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+});
+
+const ExtendedSchema = z.object({
+  id: z.string(),
+}).merge(z.object({
+  email: z.string(),
+  age: z.number().optional(),
+}));
+
+const ReferencedSchema = z.object({
+  name: z.number(),
+}).merge(BaseSchema);
+"##;
+    let nodes = extract_file("merge-schema.ts", src);
+    assert_eq!(runtime_field(&nodes, "ExtendedSchema.id").detail, "string");
+    assert_eq!(
+        runtime_field(&nodes, "ExtendedSchema.email").detail,
+        "string"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "ExtendedSchema.age").detail,
+        "number | null"
+    );
+    assert_eq!(runtime_field(&nodes, "ReferencedSchema.id").detail, "string");
+    assert_eq!(
+        runtime_field(&nodes, "ReferencedSchema.name").detail,
+        "string",
+        "merge overrides colliding fields with the right-hand schema"
+    );
+}
+
+#[test]
+fn zod_partial_marks_all_fields_optional() {
+    let src = r##"
+export const PartialUserSchema = z.object({
+  id: z.string(),
+  email: z.string(),
+  age: z.number().nullable(),
+}).extend({
+  role: z.enum(["admin", "user"]),
+}).partial();
+"##;
+    let nodes = extract_file("partial-schema.ts", src);
+    assert_eq!(
+        runtime_field(&nodes, "PartialUserSchema.id").detail,
+        "string | null"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "PartialUserSchema.email").detail,
+        "string | null"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "PartialUserSchema.age").detail,
+        "number | null",
+        "existing nullable suffix must not be duplicated"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "PartialUserSchema.role").detail,
+        "string | null"
+    );
+}
+
+#[test]
+fn zod_deeply_nested_chained_modifiers() {
+    let src = r##"
+const DeepSchema = z.object({
+  profile: z.object({
+    name: z.string().min(1).optional().nullable(),
+    tags: z.array(z.string().optional()).default([]).nullable(),
+  }).partial(),
+  nested: z.array(z.object({ id: z.uuid() })).optional(),
+  status: z.enum(["new", "done"]).nullable().default("new"),
+}).partial();
+"##;
+    let nodes = extract_file("deep-schema.ts", src);
+    assert_eq!(
+        runtime_field(&nodes, "DeepSchema.profile").detail,
+        "object | null"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "DeepSchema.nested").detail,
+        "unknown[] | null"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "DeepSchema.status").detail,
+        "string | null"
+    );
+    assert_absent(&nodes, "DeepSchema.name");
+    assert_absent(&nodes, "DeepSchema.tags");
+}
+
+#[test]
+fn valibot_nested_object_and_pipe_chains() {
+    let src = r##"
+const ProfileSchema = v.object({
+  address: v.object({ city: v.string() }),
+  lines: v.pipe(v.array(v.object({ sku: v.string() })), v.minLength(1)),
+  nickname: v.pipe(v.optional(v.string())),
+  aliased: v.nullable(v.pipe(v.string(), v.trim())),
+});
+"##;
+    let nodes = extract_file("profile-schema.ts", src);
+    assert_eq!(
+        runtime_field(&nodes, "ProfileSchema.address").detail,
+        "object"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "ProfileSchema.lines").detail,
+        "unknown[]"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "ProfileSchema.nickname").detail,
+        "string | null"
+    );
+    assert_eq!(
+        runtime_field(&nodes, "ProfileSchema.aliased").detail,
+        "string | null"
+    );
+}
+
+#[test]
+fn valibot_chained_partial_pick_and_omit() {
+    let src = r##"
+const CombinedSchema = v.omit(
+  v.partial(
+    v.pick(
+      v.object({
+        id: v.string(),
+        email: v.string(),
+        secret: v.string(),
+      }),
+      ["id", "email"],
+    ),
+  ),
+  ["email"],
+);
+"##;
+    let nodes = extract_file("combined-schema.ts", src);
+    assert_eq!(
+        runtime_field(&nodes, "CombinedSchema.id").detail,
+        "string | null"
+    );
+    assert_absent(&nodes, "CombinedSchema.email");
+    assert_absent(&nodes, "CombinedSchema.secret");
+}
+
+#[test]
 fn valibot_object_scalars_are_extracted() {
     let src = r##"
 const UserSchema = v.object({

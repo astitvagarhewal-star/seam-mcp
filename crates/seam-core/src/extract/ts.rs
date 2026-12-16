@@ -223,6 +223,8 @@ struct CallArgs {
 /// the `zod` / `valibot` brand as its shape.
 fn extract_runtime_schemas(file: &str, text: &str, lang: &str, out: &mut Vec<ContractNode>) {
     let ignores = IgnoreLines::parse(text);
+    let mut known: std::collections::HashMap<String, Vec<RuntimeField>> =
+        std::collections::HashMap::new();
     for cap in RE_RUNTIME_DECL.captures_iter(text) {
         let Some(whole) = cap.get(0) else {
             continue;
@@ -232,7 +234,7 @@ fn extract_runtime_schemas(file: &str, text: &str, lang: &str, out: &mut Vec<Con
         if ignores.is_ignored(line) {
             continue;
         }
-        let Some(schema) = parse_runtime_schema(text, whole.end(), &ignores) else {
+        let Some(schema) = parse_runtime_schema(text, whole.end(), &ignores, &known) else {
             continue;
         };
         out.push(ContractNode::new(
@@ -244,7 +246,7 @@ fn extract_runtime_schemas(file: &str, text: &str, lang: &str, out: &mut Vec<Con
             schema.brand.to_string(),
             String::new(),
         ));
-        for field in schema.fields {
+        for field in &schema.fields {
             if ignores.is_ignored(field.line) {
                 continue;
             }
@@ -255,15 +257,21 @@ fn extract_runtime_schemas(file: &str, text: &str, lang: &str, out: &mut Vec<Con
                 field.line,
                 format!("{name}.{}", field.name),
                 name.clone(),
-                field.detail,
+                field.detail.clone(),
             ));
         }
+        known.insert(name, schema.fields);
     }
 }
 
 /// Parse a schema expression starting at `pos` (just after the `=`). Returns
 /// `None` for ordinary values, so non-validator declarations stay untouched.
-fn parse_runtime_schema(text: &str, pos: usize, ignores: &IgnoreLines) -> Option<RuntimeSchema> {
+fn parse_runtime_schema(
+    text: &str,
+    pos: usize,
+    ignores: &IgnoreLines,
+    known: &std::collections::HashMap<String, Vec<RuntimeField>>,
+) -> Option<RuntimeSchema> {
     let (path, after_path) = read_callee_path(text, pos)?;
     let brand = if path.starts_with("z.") {
         "zod"
@@ -283,7 +291,7 @@ fn parse_runtime_schema(text: &str, pos: usize, ignores: &IgnoreLines) -> Option
         "v.pipe" => {
             let ranges = split_ranges(text, call.start, call.end);
             let (start, _) = *ranges.first()?;
-            let mut schema = parse_runtime_schema(text, start, ignores)?;
+            let mut schema = parse_runtime_schema(text, start, ignores, known)?;
             for (start, end) in ranges.iter().skip(1) {
                 if has_null_modifier(&text[*start..*end]) {
                     mark_all_optional(&mut schema.fields);
@@ -293,14 +301,14 @@ fn parse_runtime_schema(text: &str, pos: usize, ignores: &IgnoreLines) -> Option
         }
         "v.partial" => {
             let (start, _) = *split_ranges(text, call.start, call.end).first()?;
-            let mut schema = parse_runtime_schema(text, start, ignores)?;
+            let mut schema = parse_runtime_schema(text, start, ignores, known)?;
             mark_all_optional(&mut schema.fields);
             schema
         }
         "v.pick" | "v.omit" => {
             let ranges = split_ranges(text, call.start, call.end);
             let (start, _) = *ranges.first()?;
-            let mut schema = parse_runtime_schema(text, start, ignores)?;
+            let mut schema = parse_runtime_schema(text, start, ignores, known)?;
             if let Some((start, _)) = ranges.get(1) {
                 let keys = keys_in_expr(text, *start);
                 if !keys.is_empty() {
@@ -315,17 +323,19 @@ fn parse_runtime_schema(text: &str, pos: usize, ignores: &IgnoreLines) -> Option
         }
         _ => return None,
     };
-    apply_runtime_chain(text, call.after, &mut schema, ignores);
+    apply_runtime_chain(text, call.after, &mut schema, ignores, known);
     Some(schema)
 }
 
-/// Apply Zod chain operations (`.extend`, `.pick`, `.omit`, `.partial`) and
-/// ignore type-level modifiers that do not change the field set.
+/// Apply Zod chain operations (`.extend`, `.merge`, `.pick`, `.omit`,
+/// `.partial`) and ignore type-level modifiers that do not change the field
+/// set.
 fn apply_runtime_chain(
     text: &str,
     mut pos: usize,
     schema: &mut RuntimeSchema,
     ignores: &IgnoreLines,
+    known: &std::collections::HashMap<String, Vec<RuntimeField>>,
 ) {
     loop {
         pos = skip_insignificant(text, pos);
@@ -338,10 +348,19 @@ fn apply_runtime_chain(
         pos = after_member;
         let call = read_call(text, pos);
         match member.as_str() {
-            "extend" => {
+            "extend" | "merge" => {
                 if let Some(call) = &call {
                     let open = skip_insignificant(text, call.start);
-                    if let Some(extra) = parse_object_fields(text, open, ignores) {
+                    let extra = if text.as_bytes().get(open) == Some(&b'{') {
+                        parse_object_fields(text, open, ignores)
+                    } else if let Some(parsed) =
+                        parse_runtime_schema(text, open, ignores, known)
+                    {
+                        Some(parsed.fields)
+                    } else {
+                        read_identifier(text, open).and_then(|(ident, _)| known.get(&ident).cloned())
+                    };
+                    if let Some(extra) = extra {
                         merge_fields(&mut schema.fields, extra);
                     }
                 }
