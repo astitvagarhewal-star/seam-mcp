@@ -27,7 +27,10 @@ pub fn run_hook_post_edit() -> anyhow::Result<()> {
         )
         .try_init();
     let mut buf = String::new();
-    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+    // Invalid UTF-8 or other read errors must not break the agent loop
+    if std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf).is_err() {
+        return Ok(());
+    }
     match handle_payload(&buf) {
         Ok(out) => {
             if !out.is_empty() {

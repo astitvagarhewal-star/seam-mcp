@@ -130,22 +130,20 @@ fn check_fields(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
         // Canonical name matching for struct names: snake_case, camelCase, PascalCase all match
         // This allows matching `Order` (TypeScript) with `Order` (Rust) even if casing differs
         let sname_canonical = canonical_name(sname);
-        let Some(ps) = structs
-            .iter()
-            .find(|s| matches!(s.lang.as_str(), "rust" | "python" | "go") && canonical_name(&s.name) == sname_canonical)
-        else {
+        let Some(ps) = structs.iter().find(|s| {
+            matches!(s.lang.as_str(), "rust" | "python" | "go")
+                && canonical_name(&s.name) == sname_canonical
+        }) else {
             continue;
         };
 
         // Field names must match exactly for JSON wire format contracts.
         // If the field is named `totalAmount` in TypeScript and `total_amount` in Rust
         // (without serde rename), these produce different JSON keys and are a bug.
-        let prod = producer_fields
-            .iter()
-            .find(|f| {
-                let f_field = f.name.split_once('.').map(|(_, w)| w);
-                f.shape == ps.name && f_field == Some(field)
-            });
+        let prod = producer_fields.iter().find(|f| {
+            let f_field = f.name.split_once('.').map(|(_, w)| w);
+            f.shape == ps.name && f_field == Some(field)
+        });
 
         match prod {
             None => out.push(Mismatch {
@@ -166,7 +164,8 @@ fn check_fields(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
                 // Check nullability severity tier
                 let backend_null = Nullability::from_type_annotation(&p.lang, &p.detail);
                 let frontend_null = Nullability::from_type_annotation(&cf.lang, &cf.detail);
-                let nullability_issue = NullabilitySeverity::from_nullability(backend_null, frontend_null);
+                let nullability_issue =
+                    NullabilitySeverity::from_nullability(backend_null, frontend_null);
 
                 if a != CanonicalType::Unknown && b != CanonicalType::Unknown && a != b {
                     let severity = nullability_issue

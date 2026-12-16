@@ -196,7 +196,8 @@ fn generate_mixed_repo(dst: &Path, file_count: usize) {
 
     // Generate some Rust files
     for i in 0..file_count / 4 {
-        let content = format!(r#"
+        let content = format!(
+            r#"
 pub struct Item{i} {{
     pub id: u64,
     pub name: String,
@@ -206,13 +207,15 @@ pub struct Item{i} {{
 pub fn get_item{i}() -> Item{i} {{
     Item{i} {{ id: 1, name: "test".to_string(), value: None }}
 }}
-"#);
+"#
+        );
         std::fs::write(dst.join("src").join(format!("item_{i}.rs")), content).unwrap();
     }
 
     // Generate TypeScript files
     for i in 0..file_count / 4 {
-        let content = format!(r#"
+        let content = format!(
+            r#"
 export interface Item{i} {{
     id: number;
     name: string;
@@ -231,13 +234,15 @@ export async function createItem{i}(data: Partial<Item{i}>): Promise<Item{i}> {{
     }});
     return res.json();
 }}
-"#);
+"#
+        );
         std::fs::write(dst.join("routes").join(format!("api_{i}.ts")), content).unwrap();
     }
 
     // Generate SQL migration files
     for i in 0..file_count / 8 {
-        let content = format!(r#"
+        let content = format!(
+            r#"
 CREATE TABLE items_{i} (
     id SERIAL PRIMARY KEY,
     name TEXT NOT NULL,
@@ -246,8 +251,13 @@ CREATE TABLE items_{i} (
 );
 
 CREATE INDEX idx_items_{i}_name ON items_{i}(name);
-"#);
-        std::fs::write(dst.join("db").join(format!("{:03}_create_items.sql", i)), content).unwrap();
+"#
+        );
+        std::fs::write(
+            dst.join("db").join(format!("{:03}_create_items.sql", i)),
+            content,
+        )
+        .unwrap();
     }
 
     // Generate Prisma schema file

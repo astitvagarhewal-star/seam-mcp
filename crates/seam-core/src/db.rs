@@ -299,7 +299,8 @@ impl Store {
     pub fn current_files(&self) -> Result<std::collections::HashSet<String>> {
         let mut stmt = self.conn.prepare("SELECT path FROM files")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        let files: std::collections::HashSet<String> = rows.collect::<std::result::Result<Vec<_>, _>>()?
+        let files: std::collections::HashSet<String> = rows
+            .collect::<std::result::Result<Vec<_>, _>>()?
             .into_iter()
             .collect();
         Ok(files)
@@ -307,7 +308,10 @@ impl Store {
 
     /// Purge nodes and file entries for files no longer present in the workspace.
     /// Call this after `index_repo` to clean up deleted/renamed files.
-    pub fn purge_stale_entries(&mut self, current: &std::collections::HashSet<String>) -> Result<usize> {
+    pub fn purge_stale_entries(
+        &mut self,
+        current: &std::collections::HashSet<String>,
+    ) -> Result<usize> {
         let mut purged_files = 0;
         let mut stmt = self.conn.prepare("SELECT path FROM files")?;
         let stale_files: Vec<String> = stmt
@@ -318,9 +322,11 @@ impl Store {
 
         for stale in &stale_files {
             // Delete all nodes for this file
-            self.conn.execute("DELETE FROM nodes WHERE file = ?1", params![stale])?;
+            self.conn
+                .execute("DELETE FROM nodes WHERE file = ?1", params![stale])?;
             // Delete the file record
-            self.conn.execute("DELETE FROM files WHERE path = ?1", params![stale])?;
+            self.conn
+                .execute("DELETE FROM files WHERE path = ?1", params![stale])?;
             purged_files += 1;
             tracing::debug!(file = stale, "purged stale entry");
         }

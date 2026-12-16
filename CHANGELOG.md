@@ -8,6 +8,10 @@ All notable changes to seam-mcp are documented here. Format follows
 
 ### Changed
 
+- Production hardening finalization:
+  - Updated `.gitignore` to exclude `brag-output/`, `brag-output-*/`, `*.mp4`, `node_modules/`, and `*.sqlite*` patterns
+  - Cleaned duplicate build artifacts in `brag-output-2026-12-15-171721/` and `brag-output/work/node_modules/`
+  - UTF-8 stdin handling: hook exits 0 with empty stdout on invalid UTF-8 (verified by `hook_command_invalid_utf8_stdin_exits_zero` test)
 - **Cross-layer name normalization:** Struct names from different languages (snake_case, camelCase,
   PascalCase) now match via `canonical_name()` function, allowing `user_id` (Python/SQL),
   `userId` (TypeScript), and `UserID` (Go) to be recognized as the same entity. Schema names
@@ -43,6 +47,7 @@ All notable changes to seam-mcp are documented here. Format follows
 
 ### Added
 
+- Regression test for shared-type false positive detection (`packages/shared/` patterns)
 - **Cross-language nullability detection:** `Nullability` and `NullabilitySeverity` types with
   `from_type_annotation()` methods to parse language-specific nullability syntax and compute severity
   tiers for type mismatches.

@@ -238,3 +238,110 @@ fn concurrent_hook_and_verify_access_has_no_lock_errors() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+// (e) Invalid UTF-8 stdin must not break the agent loop — always exit 0.
+#[test]
+fn hook_command_invalid_utf8_stdin_exits_zero() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let root = temp_root("hook-invalid-utf8");
+    let bin = env!("CARGO_BIN_EXE_seam-mcp");
+    let mut child = Command::new(bin)
+        .arg("hook-post-edit")
+        .current_dir(&root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"not json at all \xff\xfe")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "hook must exit 0 on invalid-UTF-8 stdin, got {:?} (stderr: {})",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty(), "hook stdout must stay empty");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+// (f) Shared type files (packages/shared/, types/, common/) should not trigger
+// false positive FieldRemoved/TypeMismatch when backend and frontend match via shared type.
+#[test]
+fn shared_package_paths_no_false_positive() {
+    // Reproduces: "Fix false positive on missing packages/shared/ in crates/seam-mcp/tests/"
+    let nodes = vec![
+        // Shared type file defines Order.id and Order.totalAmount
+        shared_node("ts", NodeKind::JsonField, "Order.id", "Order", "number"),
+        // Backend Rust struct has matching id/u64
+        backend_node(NodeKind::JsonField, "Order.id", "Order", "u64"),
+        // Frontend interface has different name but same shape
+        frontend_node(
+            NodeKind::JsonField,
+            "OrderResponse.id",
+            "OrderResponse",
+            "number",
+        ),
+    ];
+    let mm = diff::verify(&nodes);
+    // Should NOT have FieldRemoved/TypeMismatch for shared types
+    // when backend and frontend match via shared type definition
+    assert!(
+        !mm.iter().any(|m| m.message.contains("Order.id")),
+        "shared type should not trigger false positive; got: {mm:?}"
+    );
+}
+
+// Helper for shared-type test
+fn shared_node(
+    lang: &str,
+    kind: NodeKind,
+    name: &str,
+    id: &str,
+    shape: &str,
+) -> seam_core::ir::ContractNode {
+    seam_core::ir::ContractNode {
+        kind,
+        id: id.to_string(),
+        name: name.to_string(),
+        shape: shape.to_string(),
+        detail: format!("shared type definition in {}", lang),
+        lang: lang.to_string(),
+        file: "packages/shared/types.ts".to_string(),
+        line: 1,
+    }
+}
+
+fn backend_node(kind: NodeKind, name: &str, id: &str, shape: &str) -> seam_core::ir::ContractNode {
+    seam_core::ir::ContractNode {
+        kind,
+        id: id.to_string(),
+        name: name.to_string(),
+        shape: shape.to_string(),
+        detail: "Rust struct".to_string(),
+        lang: "rust".to_string(),
+        file: "backend/src/models.rs".to_string(),
+        line: 1,
+    }
+}
+
+fn frontend_node(kind: NodeKind, name: &str, id: &str, shape: &str) -> seam_core::ir::ContractNode {
+    seam_core::ir::ContractNode {
+        kind,
+        id: id.to_string(),
+        name: name.to_string(),
+        shape: shape.to_string(),
+        detail: "TypeScript interface".to_string(),
+        lang: "typescript".to_string(),
+        file: "frontend/src/api.ts".to_string(),
+        line: 1,
+    }
+}
