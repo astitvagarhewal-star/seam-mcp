@@ -14,7 +14,7 @@
 
 use seam_core::db::Store;
 use seam_core::diff;
-use seam_core::index::{canonical_root, lang_for, rel_path, resolve_in_root};
+use seam_core::index::{canonical_root, is_ignored_path, lang_for, rel_path, resolve_in_root};
 use std::path::{Path, PathBuf};
 
 pub fn run_hook_post_edit() -> anyhow::Result<()> {
@@ -76,6 +76,9 @@ pub fn handle_payload(buf: &str) -> anyhow::Result<String> {
                 return;
             }
         };
+        if is_ignored_path(&rel) {
+            return;
+        }
         if lang_for(Path::new(&rel)).is_some() {
             if let Err(e) = store.index_file(&rel) {
                 tracing::warn!(file = %rel, error = %e, "hook re-index failed");

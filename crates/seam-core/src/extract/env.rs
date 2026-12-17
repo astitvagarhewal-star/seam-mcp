@@ -11,8 +11,6 @@ use crate::ir::{ContractNode, NodeKind};
 use crate::lazy_re::{group, LazyRe};
 
 static RE_ENV_KEY: LazyRe = LazyRe::new(r"^[A-Za-z_][A-Za-z0-9_]*$");
-static RE_COMPOSE_LIST: LazyRe = LazyRe::new(r"^\s*-\s*([A-Za-z_][A-Za-z0-9_]*)(?:=.*)?$");
-static RE_COMPOSE_MAP: LazyRe = LazyRe::new(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:");
 static RE_ENV_HEADER: LazyRe = LazyRe::new(r"^(\s*)environment\s*:\s*(.*)$");
 
 /// Extractor for `.env*` files (and, via `Lang::Yaml`, compose `environment:` blocks).
@@ -62,6 +60,74 @@ pub fn extract_env_file(file: &str, text: &str, out: &mut Vec<ContractNode>) {
     }
 }
 
+/// Extract the env-var key from one compose `environment:` entry, accepting
+/// map (`KEY: value`), list (`- KEY=value`), quoted (`- "KEY=value"`), and
+/// value-less (`- KEY`) forms.
+fn parse_compose_env_key(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let item = if let Some(rest) = trimmed.strip_prefix('-') {
+        rest.trim_start()
+    } else {
+        trimmed
+    };
+    if item.is_empty() {
+        return None;
+    }
+    let raw_key = if let Some((k, _)) = item.split_once('=') {
+        k
+    } else if let Some((k, _)) = item.split_once(':') {
+        k
+    } else {
+        item
+    };
+    let key = raw_key.trim().trim_matches(|c| c == '"' || c == '\'');
+    if RE_ENV_KEY.is_match(key) {
+        Some(key.to_string())
+    } else {
+        None
+    }
+}
+
+/// Split a YAML flow collection body on top-level commas, respecting quoted
+/// strings and nested `[]`/`{}` so values like `A="x,y"` stay intact.
+fn split_flow_items(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' && q == '"' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => quote = Some(c),
+            '[' | '{' => depth += 1,
+            ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let last = s[start..].trim();
+    if !last.is_empty() {
+        out.push(last);
+    }
+    out
+}
+
 /// YAML (docker-compose etc.): keys under any `environment:` block, including
 /// inline `environment: [A=1, B=2]` / `environment: {A: 1}` forms.
 pub fn extract_yaml_file(file: &str, text: &str, out: &mut Vec<ContractNode>) {
@@ -77,7 +143,7 @@ pub fn extract_yaml_file(file: &str, text: &str, out: &mut Vec<ContractNode>) {
                 let is_map = inline.starts_with('{') && inline.ends_with('}');
                 if is_list || is_map {
                     let inner = &inline[1..inline.len() - 1];
-                    for item in inner.split(',') {
+                    for item in split_flow_items(inner) {
                         let item = item.trim();
                         if item.is_empty() {
                             continue;
@@ -114,15 +180,7 @@ pub fn extract_yaml_file(file: &str, text: &str, out: &mut Vec<ContractNode>) {
             env_indent = None; // left the environment block
             continue;
         }
-        let key = RE_COMPOSE_LIST
-            .captures(line)
-            .map(|c| group(&c, 1).to_string())
-            .or_else(|| {
-                RE_COMPOSE_MAP
-                    .captures(line)
-                    .map(|c| group(&c, 1).to_string())
-            });
-        if let Some(key) = key {
+        if let Some(key) = parse_compose_env_key(line) {
             out.push(ContractNode::new(
                 NodeKind::EnvKey,
                 "yaml",

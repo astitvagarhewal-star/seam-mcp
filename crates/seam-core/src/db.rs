@@ -23,6 +23,11 @@ use std::time::UNIX_EPOCH;
 /// spike RSS); they are purged from the index and skipped cleanly.
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024; // 1 MB
 
+/// Bumped whenever extraction/normalization changes in a way that makes cached
+/// rows stale. Stored in SQLite `PRAGMA user_version`; a mismatch purges the
+/// cache on open so old indexes never feed stale nodes to consumers.
+pub const CACHE_SCHEMA_VERSION: i64 = 2;
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS files (
     path TEXT PRIMARY KEY,
@@ -75,7 +80,7 @@ impl Store {
                 .open(&db)
                 .map_err(|e| SeamError::io(db.display().to_string(), e))?;
         }
-        let conn = Connection::open(&db)?;
+        let mut conn = Connection::open(&db)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -123,6 +128,16 @@ impl Store {
         )?;
         if !has_size {
             conn.execute_batch("ALTER TABLE files ADD COLUMN size INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        // Invalidate cached rows whenever the cache schema/extraction contract
+        // version changed. The wipe runs in an IMMEDIATE transaction so two
+        // processes opening an old index concurrently cannot interleave.
+        let cache_version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if cache_version != CACHE_SCHEMA_VERSION {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute_batch("DELETE FROM nodes; DELETE FROM files;")?;
+            tx.pragma_update(None, "user_version", CACHE_SCHEMA_VERSION)?;
+            tx.commit()?;
         }
         Ok(Store { root, conn })
     }
@@ -172,11 +187,13 @@ impl Store {
             self.remove_file(rel)?;
             return Ok(false);
         }
+        // Nanosecond precision: whole-second mtimes would miss same-size edits
+        // written within the same second (common in hook/save loops).
         let mtime = meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
+            .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
             .unwrap_or(0);
 
         // Fast path: same mtime AND size as last index => content unchanged,
@@ -196,7 +213,16 @@ impl Store {
             }
         }
 
-        let raw = std::fs::read(&abs).map_err(|e| SeamError::io(abs.display().to_string(), e))?;
+        let raw = match std::fs::read(&abs) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Vanished between metadata() and read(): purge instead of
+                // aborting the whole repo index pass.
+                self.remove_file(rel)?;
+                return Ok(true);
+            }
+            Err(e) => return Err(SeamError::io(abs.display().to_string(), e)),
+        };
         let hash = blake3::hash(&raw).to_hex().to_string();
         if prev.as_ref().map(|(h, _, _)| h.as_str()) == Some(hash.as_str()) {
             // content identical (mtime touched only): refresh mtime/size row
@@ -239,10 +265,12 @@ impl Store {
     }
 
     pub fn remove_file(&mut self, rel: &str) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM nodes WHERE file = ?1", params![rel])?;
-        self.conn
-            .execute("DELETE FROM files WHERE path = ?1", params![rel])?;
+        // Atomic: nodes and the files row disappear together so a concurrent
+        // reader never observes an orphaned half-deleted contract.
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM nodes WHERE file = ?1", params![rel])?;
+        tx.execute("DELETE FROM files WHERE path = ?1", params![rel])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -380,5 +408,53 @@ impl Store {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_cache_version_purges_index_on_open() {
+        let root = std::env::temp_dir().join(format!(
+            "seam-core-db-version-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("api.ts"), "fetch('/api/v1');\n").unwrap();
+
+        let db_path;
+        {
+            let mut store = Store::open(&root).unwrap();
+            store.index_repo().unwrap();
+            assert!(!store.all_nodes().unwrap().is_empty());
+            db_path = store.db_path();
+        }
+
+        // Simulate an index produced by an older cache/extraction version.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.pragma_update(None, "user_version", 1i64).unwrap();
+        }
+
+        let mut reopened = Store::open(&root).unwrap();
+        assert!(
+            reopened.all_nodes().unwrap().is_empty(),
+            "stale cache version must purge old rows"
+        );
+        assert_eq!(reopened.index_repo().unwrap(), 1);
+        assert!(reopened
+            .all_nodes()
+            .unwrap()
+            .iter()
+            .any(|n| n.name == "GET /api/v1"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

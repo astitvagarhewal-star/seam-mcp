@@ -196,6 +196,13 @@ impl SeamServer {
             validate_rel_filter(pth)?;
         }
         let severity = p.severity.clone();
+        if let Some(sev) = &severity {
+            if !verify::is_valid_severity(sev) {
+                return Err(to_mcp(SeamError::InvalidInput(format!(
+                    "invalid severity `{sev}` (expected `error` or `warning`)"
+                ))));
+            }
+        }
         let root = self.root.clone();
         let mm: Vec<Mismatch> = run_blocking(move || {
             let mut store = Store::open(&root)?;
@@ -207,8 +214,12 @@ impl SeamServer {
         let mm = diff::path_filter(mm, &paths);
         let mm = diff::severity_filter(mm, severity.as_deref());
         let count = mm.len();
+        // Enrich each mismatch with expected/actual, file:line locations, a
+        // suggested fix, and confidence while preserving the base fields.
+        let diagnostics: Vec<serde_json::Value> =
+            mm.iter().map(verify::mismatch_diagnostic).collect();
         Ok(json_result(
-            &serde_json::json!({ "count": count, "mismatches": mm }),
+            &serde_json::json!({ "count": count, "mismatches": diagnostics }),
         ))
     }
 

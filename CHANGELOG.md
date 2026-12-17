@@ -6,9 +6,15 @@ All notable changes to seam-mcp are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-12-16
+
 ### Changed
 
-- Production hardening finalization:
+- **Release packaging:** scripts/package-release.sh and scripts/run-seam.sh now respect `CARGO_TARGET_DIR` environment variable for reproducible builds.
+- **Publishing metadata:** Bumped all version fields to `0.2.0` in Cargo.toml, server.json, and .claude-plugin manifests.
+- **README install blocks:** Added prominent, copy-pasteable installation sections for Claude Code plugin, MCP server stdio, and Cargo/prebuilt binary.
+- **Version bump:** Updated workspace version to `0.2.0` with matching crate dependency versions and regenerated Cargo.lock.
+- **Production hardening finalization:**
   - Updated `.gitignore` to exclude `brag-output/`, `brag-output-*/`, `*.mp4`, and SQLite files
   - Cleaned duplicate build artifacts in `brag-output-2026-12-15-171721/` and `brag-output/work/node_modules/`
   - UTF-8 stdin handling: hook exits 0 with empty stdout on invalid UTF-8 (verified by `hook_command_invalid_utf8_stdin_exits_zero` test)
@@ -109,3 +115,4 @@ seam-guard skill) that detects cross-boundary wire-contract drift in full-stack 
   `dist/seam-mcp-<os>-<arch>.tar.gz` for attaching to GitHub releases.
 
 [0.1.0]: https://github.com/astitvagarhewal-star/seam-mcp/releases/tag/v0.1.0
+[0.2.0]: https://github.com/astitvagarhewal-star/seam-mcp/releases/tag/v0.2.0

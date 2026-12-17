@@ -57,7 +57,7 @@ pub fn lang_for(path: &Path) -> Option<Lang> {
 }
 
 /// Directories never walked or indexed, regardless of .gitignore.
-const SKIP_DIRS: [&str; 8] = [
+const SKIP_DIRS: [&str; 14] = [
     "target",
     "node_modules",
     ".seam",
@@ -66,7 +66,34 @@ const SKIP_DIRS: [&str; 8] = [
     "venv",
     "dist",
     "build",
+    "coverage",
+    "__pycache__",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".cache",
 ];
+
+/// Repo-relative paths that are generated/vendored and should never enter the
+/// contract graph: heavy build/vendor directories and dependency lockfiles.
+/// Used by both the repo walker and the `hook-post-edit` fast path.
+pub fn is_ignored_path(rel: &str) -> bool {
+    let normalized = rel.replace('\\', "/");
+    for part in normalized.split('/') {
+        if SKIP_DIRS.contains(&part) {
+            return true;
+        }
+    }
+    let file = normalized.rsplit('/').next().unwrap_or(normalized.as_str());
+    let lower = file.to_ascii_lowercase();
+    lower.ends_with(".lock")
+        || lower.ends_with("-lock.json")
+        || lower.ends_with("-lock.yaml")
+        || lower.ends_with("-lock.yml")
+        || lower.ends_with(".min.js")
+        || lower.ends_with(".min.mjs")
+        || lower.ends_with(".min.cjs")
+}
 
 /// Walk the repo respecting .gitignore/.git/info/exclude; skip heavy/irrelevant
 /// dirs and never follow symlinks (symlink loops are impossible with
@@ -89,7 +116,8 @@ pub fn walk_files(root: &Path) -> Vec<PathBuf> {
         let skip = p
             .components()
             .any(|c| matches!(c.as_os_str().to_str(), Some(name) if SKIP_DIRS.contains(&name)));
-        if !skip {
+        let rel = rel_path(root, p);
+        if !skip && !is_ignored_path(&rel) {
             out.push(p.to_path_buf());
         }
     }

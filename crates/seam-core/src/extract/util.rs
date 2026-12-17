@@ -1,8 +1,39 @@
 //! Shared helpers for the AST-based extractors (ts, rust, python, go).
 //! Keeping one copy here deduplicates the tree-sitter traversal boilerplate.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 use tree_sitter::{Node, Query, QueryCursor};
+
+/// Compiled tree-sitter queries are expensive to build (each `Query::new`
+/// compiles the S-expression against the grammar) and every extractor runs the
+/// same handful of static queries on every file. Cache them per
+/// `(Language, query source)` so repo-wide indexing compiles each query once.
+fn cached_query(language: &tree_sitter::Language, src: &str) -> Option<Arc<Query>> {
+    type Key = (tree_sitter::Language, String);
+    type Cache = Mutex<HashMap<Key, Option<Arc<Query>>>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (language.clone(), src.to_string());
+    if let Ok(map) = cache.lock() {
+        if let Some(entry) = map.get(&key) {
+            return entry.clone();
+        }
+    }
+    let compiled = Query::new(language, src).ok().map(Arc::new);
+    if compiled.is_none() {
+        tracing::warn!(query = src, "invalid tree-sitter query; skipping");
+    }
+    if let Ok(mut map) = cache.lock() {
+        // Bound the cache defensively in case a caller ever passes dynamic
+        // query strings; the extractors only use static queries.
+        if map.len() >= 256 {
+            map.clear();
+        }
+        map.insert(key, compiled.clone());
+    }
+    compiled
+}
 
 /// Run one tree-sitter query over `root`, invoking `f` for every capture.
 /// Invalid queries log a warning and yield nothing — never a panic.
@@ -14,8 +45,7 @@ pub fn run_query(
     mut f: impl FnMut(Node),
 ) {
     use streaming_iterator::StreamingIteratorMut;
-    let Ok(q) = Query::new(language, src) else {
-        tracing::warn!(query = src, "invalid tree-sitter query; skipping");
+    let Some(q) = cached_query(language, src) else {
         return;
     };
     let mut cursor = QueryCursor::new();

@@ -459,3 +459,118 @@ fn hook_command_invalid_utf8_stdin_exits_zero() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+// Phase 2: every extractor must handle malformed/adversarial input without
+// panicking, slicing inside UTF-8 code points, or producing nondeterministic
+// output. Covers all ten extractor implementations plus format-only formats.
+#[test]
+fn extractors_handle_adversarial_and_malformed_inputs() {
+    use seam_core::extract::extract_file;
+
+    let deep_generics = format!(
+        "type T = {}string{};",
+        "Array<".repeat(200),
+        ">".repeat(200)
+    );
+    let deep_json = format!("{{\"properties\":{}{}}}", "[".repeat(300), "]".repeat(300));
+    let deep_proto = format!(
+        "message M {{ {} string x = 1; {} }}",
+        "message N {".repeat(200),
+        "}".repeat(200)
+    );
+    let long_line = "a".repeat(10_000);
+
+    let cases: Vec<(&str, String)> = vec![
+        ("weird.ts", "interface X { café: string; \"unterminated: number }\n`${".into()),
+        ("dup.ts", "type A<T = = > = ; class { ))) fetch(`/api/${".into()),
+        ("big.ts", deep_generics),
+        ("raw.rs", "struct S { r#\"unterminated \u{0} café } #[serde(rename = \"x\"] ".into()),
+        ("many.rs", "pub struct T { x: ".repeat(200)),
+        ("app.py", "class C:\n  café: list[dict[str, \"unterminated\n  x = f(\"{".into()),
+        ("deep.py", format!("class C:\n  x: {}int{}", "List[".repeat(300), "]".repeat(300))),
+        ("trunc.sql", "CREATE TABLE t (id INT; /* unterminated $$ SELECT 'é".into()),
+        ("quote.sql", format!("SELECT '{}", long_line)),
+        ("main.go", "package main\nfunc f() { r.Get(`unterminated 😀\n type T struct { A string `json:\"é".into()),
+        ("broken.go", "type T struct { A string `desc:\"héllo\" json:\"café\" ` }".into()),
+        ("schema.prisma", "model A {\n  x String @default(\"}\n/* } \n enum E { A".into()),
+        ("bad.proto", "message M { string é = \"unterminated; /* é \n oneof {".into()),
+        ("deep.proto", deep_proto),
+        ("bad.graphql", "type Q { field(arg: \"unterminated é\n \"\"\"block\n type Z { x: Int".into()),
+        ("openapi.yaml", "openapi: 3.0.0\npaths:\n  /api/x:\n    get:\n      responses: [é, {".into()),
+        ("openapi.json", "{\"openapi\":\"3.0.0\",\"components\":{\"schemas\":{\"A\":{\"properties\":{\"é\":{\"type\":\"string\"".into()),
+        ("schema.json", deep_json),
+        ("bomb.json", "{\"$defs\":{\"A\":{\"$ref\":\"#/$defs/A\"}},\"properties\":{\"x\":{\"$ref\":\"#/$defs/A\"}}}".into()),
+        ("broken.avsc", "{\"type\":\"record\",\"name\":\"A\",\"fields\":[{\"name\":\"é\",\"type\":[\"null\",".into()),
+        ("docker-compose.yml", "services:\n  a:\n    environment: [\"A=\"x,y\", 'B'\n".into()),
+        (".env", "export =bad\n=BROKEN\nOK_KEY=é\u{0}\n   # c\n\"QUOTED\"=1\n".into()),
+    ];
+
+    for (rel, text) in &cases {
+        let a = extract_file(rel, text);
+        let b = extract_file(rel, text);
+        assert_eq!(
+            format!("{a:?}"),
+            format!("{b:?}"),
+            "extraction of {rel} must be deterministic"
+        );
+        for n in &a {
+            assert!(!n.name.is_empty(), "empty node name for {rel}");
+            assert!(n.name.len() < 1_000_000, "unbounded name for {rel}");
+        }
+    }
+}
+
+// Phase 2: hook fast path must skip ignored directories/lockfiles/build output
+// and still accept workspace paths containing spaces and '#'.
+#[test]
+fn hook_ignores_generated_paths_and_handles_spaces_and_hash() {
+    let root = temp_root("hook-spaces-hash");
+    let proj = root.join("my app #1");
+    fs::create_dir_all(proj.join("node_modules/pkg")).unwrap();
+    fs::create_dir_all(proj.join("dist")).unwrap();
+    fs::create_dir_all(proj.join(".git")).unwrap();
+    let route_rs = "#[get(\"/api/orders\")]\nasync fn list() {}\n";
+    let consumer_ts = "fetch('/api/orders');\n";
+    fs::write(proj.join("main.rs"), route_rs).unwrap();
+    fs::write(proj.join("api.ts"), consumer_ts).unwrap();
+    fs::write(
+        proj.join("node_modules/pkg/x.ts"),
+        "fetch('/api/generated');\n",
+    )
+    .unwrap();
+    fs::write(proj.join("dist/bundle.js"), "fetch('/api/generated');\n").unwrap();
+    fs::write(proj.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(proj.join("package-lock.json"), "{}").unwrap();
+
+    let mut store = Store::open(&root).unwrap();
+    store.index_repo().unwrap();
+    let nodes = store.all_nodes().unwrap();
+    assert!(
+        nodes.iter().all(|n| !n.file.contains("node_modules")
+            && !n.file.contains("dist/")
+            && !n.file.contains(".git/")
+            && !n.file.ends_with("lock.json")),
+        "generated paths leaked into index: {:?}",
+        nodes.iter().map(|n| &n.file).collect::<Vec<_>>()
+    );
+    assert!(
+        nodes.iter().any(|n| n.file.contains("my app #1/api.ts")),
+        "spaces/# path missing from index: {:?}",
+        nodes.iter().map(|n| &n.file).collect::<Vec<_>>()
+    );
+
+    // Hook payload for a file inside the space/# path must work and stay silent
+    // when healthy (and compiling with the index).
+    let api_abs = proj.join("api.ts").to_string_lossy().to_string();
+    let out = handle_payload(&hook_payload(&root, &api_abs)).unwrap();
+    assert!(out.is_empty(), "healthy edit should be silent, got: {out}");
+
+    // Ignored paths produce a clean no-op / silent hook response.
+    for rel in ["node_modules/pkg/x.ts", "dist/bundle.js", ".git/HEAD"] {
+        let abs = proj.join(rel).to_string_lossy().to_string();
+        let out = handle_payload(&hook_payload(&root, &abs)).unwrap();
+        assert!(out.is_empty(), "ignored path {rel} produced output: {out}");
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -10,18 +10,19 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 
 if command -v seam-mcp >/dev/null 2>&1; then
   BIN="seam-mcp"
-elif [ -x "$ROOT/target/release/seam-mcp" ]; then
-  BIN="$ROOT/target/release/seam-mcp"
-elif [ -x "$ROOT/target/debug/seam-mcp" ]; then
-  BIN="$ROOT/target/debug/seam-mcp"
+elif [ -x "$TARGET_DIR/release/seam-mcp" ]; then
+  BIN="$TARGET_DIR/release/seam-mcp"
+elif [ -x "$TARGET_DIR/debug/seam-mcp" ]; then
+  BIN="$TARGET_DIR/debug/seam-mcp"
 else
   echo "seam-mcp: binary not found." >&2
   echo "  install: download a release binary and put it on PATH, or" >&2
   echo "           cargo install --path crates/seam-mcp, or build with:" >&2
-  echo "           cargo build --release   (then this script finds target/release/seam-mcp)" >&2
+  echo "           cargo build --release   (then this script finds ${TARGET_DIR}/release/seam-mcp)" >&2
   exit 1
 fi
 

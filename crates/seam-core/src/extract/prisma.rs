@@ -17,8 +17,10 @@ use crate::extract::ContractExtractor;
 use crate::index::Lang;
 use crate::ir::{ContractNode, NodeKind};
 use crate::lazy_re::{group, group_end, group_start, LazyRe};
+use std::collections::HashSet;
 
 static RE_MODEL: LazyRe = LazyRe::new(r#"(?m)^\s*model\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{"#);
+static RE_ENUM: LazyRe = LazyRe::new(r#"(?m)^\s*enum\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{"#);
 static RE_FIELD: LazyRe = LazyRe::new(r#"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s+(\S[^\n]*)"#);
 static RE_MAP: LazyRe = LazyRe::new(r#"@map\(\s*"([^"]+)""#);
 static RE_TABLE_MAP: LazyRe = LazyRe::new(r#"@@map\(\s*"([^"]+)""#);
@@ -37,23 +39,84 @@ impl ContractExtractor for PrismaExtractor {
     }
 }
 
-/// Find the matching close brace for the `{` at byte offset `open`.
+/// Find the matching close brace for the `{` at byte offset `open`, ignoring
+/// braces inside strings, line comments (`//`), and block comments (`/* */`).
 fn block_end(text: &str, open: usize) -> usize {
     let bytes = text.as_bytes();
     let mut depth = 0i32;
-    for (i, &b) in bytes.iter().enumerate().skip(open) {
+    let mut i = open;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    let mut in_string: Option<u8> = None;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(q) = in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                in_string = None;
+            }
+            i += 1;
+            continue;
+        }
         match b {
-            b'{' => depth += 1,
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                in_line_comment = true;
+                i += 2;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                in_block_comment = true;
+                i += 2;
+            }
+            b'"' => {
+                in_string = Some(b'"');
+                i += 1;
+            }
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
             b'}' => {
                 depth -= 1;
                 if depth == 0 {
                     return i;
                 }
+                i += 1;
             }
-            _ => {}
+            _ => i += 1,
         }
     }
     text.len()
+}
+
+/// Collect the names of declared `enum` types (not their members): enum-typed
+/// model fields are persisted/serialized as strings on the wire.
+fn enum_names(text: &str) -> HashSet<String> {
+    RE_ENUM
+        .captures_iter(text)
+        .iter()
+        .map(|cap| group(cap, 1).to_string())
+        .filter(|name| !name.is_empty())
+        .collect()
 }
 
 pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
@@ -62,6 +125,7 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
         .iter()
         .map(|cap| group(cap, 1))
         .collect();
+    let enums = enum_names(text);
     for cap in RE_MODEL.captures_iter(text) {
         let model = group(&cap, 1);
         let open = group_end(&cap, 0).saturating_sub(1); // position of '{'
@@ -87,10 +151,24 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
                 .unwrap_or_else(|| field.to_lowercase());
             let ty = rest.split_whitespace().next().unwrap_or("").to_string();
             let base_ty = ty.trim_end_matches('?');
+            let elem_ty = base_ty.trim_end_matches("[]");
             // relation fields point at another model and have no DB column
-            if rest.contains("@relation") || models.contains(&base_ty) {
+            if rest.contains("@relation") || models.contains(&base_ty) || models.contains(&elem_ty)
+            {
                 continue;
             }
+            // Prisma enums are persisted/serialized as strings on the wire.
+            let detail = if enums.contains(base_ty) || enums.contains(elem_ty) {
+                if ty.ends_with('?') {
+                    "String?".to_string()
+                } else if base_ty.ends_with("[]") {
+                    "String[]".to_string()
+                } else {
+                    "String".to_string()
+                }
+            } else {
+                ty
+            };
             out.push(ContractNode::new(
                 NodeKind::Column,
                 "prisma",
@@ -98,7 +176,7 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
                 fline.max(line),
                 format!("{table}.{col}"),
                 "present".to_string(),
-                ty,
+                detail,
             ));
         }
     }
