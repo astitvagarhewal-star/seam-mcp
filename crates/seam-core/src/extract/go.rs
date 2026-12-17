@@ -7,10 +7,17 @@ use crate::extract::util::{run_query, text_of, IgnoreLines};
 use crate::extract::ContractExtractor;
 use crate::index::Lang;
 use crate::ir::{normalize_route_path, ContractNode, NodeKind};
+use crate::lazy_re::{group as re_group, LazyRe};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
-const UPPER_METHODS: [&str; 7] = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"];
+const UPPER_METHODS: [&str; 8] = [
+    "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE",
+];
+
+static RE_GROUP_ASSIGN: LazyRe = LazyRe::new(
+    r#"(?m)^[ \t]*([A-Za-z_]\w*)\s*:?=\s*([A-Za-z_]\w*)\.(?:Group|Route)\(\s*["`]([^"`]*)["`]"#,
+);
 
 /// Extractor for `.go` files.
 pub struct GoExtractor;
@@ -33,7 +40,25 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
     let root = tree.root_node();
     let bytes = text.as_bytes();
 
-    // routes: http.HandleFunc("/api/x", h), r.GET("/api/x", h), e.POST(...)
+    // Route groups declared through `api := r.Group("/api")` or `Route(...)`;
+    // group prefixes are prepended to routes registered on the child router.
+    let group_prefixes: HashMap<String, (String, String)> = RE_GROUP_ASSIGN
+        .captures_iter(text)
+        .iter()
+        .filter_map(|cap| {
+            let var = re_group(cap, 1).to_string();
+            let parent = re_group(cap, 2).to_string();
+            let prefix = re_group(cap, 3).to_string();
+            if var == parent {
+                None
+            } else {
+                Some((var, (parent, prefix)))
+            }
+        })
+        .collect();
+
+    // routes: http.HandleFunc("/api/x", h), r.GET("/api/x", h), e.POST(...),
+    // Chi-style r.Get(...), Gin/Echo groups, and closure-scoped Route groups.
     run_query(&language, root, bytes, "(call_expression) @c", |call| {
         let Some(fn_node) = call.child_by_field_name("function") else {
             return;
@@ -49,23 +74,26 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
             .child_by_field_name("field")
             .map(|n| text_of(n, bytes))
             .unwrap_or_default();
-        let mut method = if UPPER_METHODS.contains(&field.as_str()) {
-            field.clone()
-        } else if (field == "HandleFunc" || field == "Handle") && obj == "http" {
-            "GET".to_string()
-        } else {
-            return;
-        };
+        let mut method = match field.as_str() {
+            "GET" | "Get" => "GET",
+            "POST" | "Post" => "POST",
+            "PUT" | "Put" => "PUT",
+            "DELETE" | "Delete" => "DELETE",
+            "PATCH" | "Patch" => "PATCH",
+            "HEAD" | "Head" => "HEAD",
+            "OPTIONS" | "Options" => "OPTIONS",
+            "TRACE" | "Trace" => "TRACE",
+            "HandleFunc" | "Handle" if obj == "http" => "GET",
+            _ => return,
+        }
+        .to_string();
         let Some(args) = call.child_by_field_name("arguments") else {
             return;
         };
-        let mut ac = args.walk();
-        let mut children = args.children(&mut ac);
-        let Some(mut path) = children
-            .find(|c| c.kind() == "interpreted_string_literal")
-            .and_then(|c| c.utf8_text(bytes).ok())
-            .map(|s| s.trim_matches('"').to_string())
-        else {
+        let Some(path_node) = first_string_arg(args) else {
+            return;
+        };
+        let Some(mut path) = decode_go_string(path_node, bytes) else {
             return;
         };
         // Go 1.22 net/http patterns: "GET /api/orders/{id}"
@@ -75,6 +103,18 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
                 method = upper;
                 path = p.trim().to_string();
             }
+        }
+        let ancestor = route_ancestor_prefix(call, bytes);
+        let var_prefix = resolve_group_prefix(&obj, &group_prefixes);
+        if !ancestor.is_empty() || !var_prefix.is_empty() {
+            let mut combined = path;
+            if !var_prefix.is_empty() {
+                combined = join_route_path(&var_prefix, &combined);
+            }
+            if !ancestor.is_empty() {
+                combined = join_route_path(&ancestor, &combined);
+            }
+            path = combined;
         }
         let segs = normalize_route_path(&path);
         out.push(ContractNode::new(
@@ -110,23 +150,19 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
         let Some(args) = call.child_by_field_name("arguments") else {
             return;
         };
-        let mut ac = args.walk();
-        let mut children = args.children(&mut ac);
-        if let Some(key) = children
-            .find(|c| c.kind() == "interpreted_string_literal")
-            .and_then(|c| c.utf8_text(bytes).ok())
-            .map(|s| s.trim_matches('"').to_string())
-        {
-            if !key.is_empty() {
-                out.push(ContractNode::new(
-                    NodeKind::EnvRead,
-                    "go",
-                    file,
-                    call.start_position().row as u32 + 1,
-                    key,
-                    "os.Getenv".to_string(),
-                    String::new(),
-                ));
+        if let Some(key_node) = first_string_arg(args) {
+            if let Some(key) = decode_go_string(key_node, bytes) {
+                if !key.is_empty() {
+                    out.push(ContractNode::new(
+                        NodeKind::EnvRead,
+                        "go",
+                        file,
+                        call.start_position().row as u32 + 1,
+                        key,
+                        "os.Getenv".to_string(),
+                        String::new(),
+                    ));
+                }
             }
         }
     });
@@ -158,6 +194,117 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
     // with local embedded-struct promotion and SQL/ORM type normalization.
     let ignores = IgnoreLines::parse(text);
     extract_structs(&language, root, file, bytes, &ignores, out);
+}
+
+// ---------------------------------------------------------------------------
+// Route literals and router groups
+// ---------------------------------------------------------------------------
+
+fn first_string_arg(args: Node) -> Option<Node> {
+    let mut cursor = args.walk();
+    let found = args.children(&mut cursor).find(|c| {
+        matches!(
+            c.kind(),
+            "interpreted_string_literal" | "raw_string_literal"
+        )
+    });
+    found
+}
+
+fn decode_go_string(node: Node, bytes: &[u8]) -> Option<String> {
+    let raw = node.utf8_text(bytes).ok()?;
+    if node.kind() == "raw_string_literal" {
+        return Some(raw.trim_matches('`').to_string());
+    }
+    let inner = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(raw);
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(esc) = chars.next() {
+                out.push(match esc {
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    '"' => '"',
+                    '\\' => '\\',
+                    '\'' => '\'',
+                    other => other,
+                });
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+fn route_group_path(call: Node, bytes: &[u8]) -> Option<String> {
+    let fn_node = call.child_by_field_name("function")?;
+    if fn_node.kind() != "selector_expression" {
+        return None;
+    }
+    let field = fn_node.child_by_field_name("field")?;
+    let field_name = field.utf8_text(bytes).ok()?;
+    if field_name != "Route" && field_name != "Group" {
+        return None;
+    }
+    let args = call.child_by_field_name("arguments")?;
+    let path_node = first_string_arg(args)?;
+    decode_go_string(path_node, bytes)
+}
+
+fn route_ancestor_prefix(call: Node, bytes: &[u8]) -> String {
+    let mut prefixes = Vec::new();
+    let mut cur = call.parent();
+    while let Some(node) = cur {
+        if node.kind() == "call_expression" {
+            if let Some(path) = route_group_path(node, bytes) {
+                prefixes.push(path);
+            }
+        }
+        cur = node.parent();
+    }
+    prefixes.reverse();
+    prefixes
+        .into_iter()
+        .fold(String::new(), |acc, p| join_route_path(&acc, &p))
+}
+
+fn resolve_group_prefix(var: &str, map: &HashMap<String, (String, String)>) -> String {
+    let mut chain = Vec::new();
+    let mut cur = var.to_string();
+    let mut seen: HashSet<String> = HashSet::new();
+    while seen.insert(cur.clone()) {
+        let Some((parent, prefix)) = map.get(&cur) else {
+            break;
+        };
+        chain.push(prefix.clone());
+        cur = parent.clone();
+    }
+    chain.reverse();
+    chain
+        .into_iter()
+        .fold(String::new(), |acc, p| join_route_path(&acc, &p))
+}
+
+fn join_route_path(prefix: &str, path: &str) -> String {
+    let p = prefix.trim().trim_end_matches('/');
+    let s = path.trim().trim_start_matches('/');
+    if p.is_empty() {
+        if path.trim().starts_with('/') {
+            path.trim().to_string()
+        } else {
+            format!("/{s}")
+        }
+    } else if s.is_empty() {
+        p.to_string()
+    } else {
+        format!("{p}/{s}")
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -390,6 +537,7 @@ fn expand_struct_fields(
 }
 
 /// Parse one struct tag into `(key, value)` pairs. Malformed tags are skipped.
+/// Parsed as characters (not bytes) so non-ASCII tag values survive intact.
 fn parse_struct_tag(raw: &str) -> Vec<(String, String)> {
     let mut s = raw.trim();
     if s.len() >= 2 && s.starts_with('`') && s.ends_with('`') {
@@ -401,55 +549,55 @@ fn parse_struct_tag(raw: &str) -> Vec<(String, String)> {
     } else {
         return Vec::new();
     }
-    let bytes = s.as_bytes();
+    let chars: Vec<char> = s.chars().collect();
     let mut out = Vec::new();
     let mut i = 0usize;
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+    while i < chars.len() {
+        while i < chars.len() && chars[i].is_whitespace() {
             i += 1;
         }
-        if i >= bytes.len() {
+        if i >= chars.len() {
             break;
         }
         let key_start = i;
-        while i < bytes.len() && bytes[i] != b':' && !bytes[i].is_ascii_whitespace() {
+        while i < chars.len() && chars[i] != ':' && !chars[i].is_whitespace() {
             i += 1;
         }
-        let key = &s[key_start..i];
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        let key: String = chars[key_start..i].iter().collect();
+        while i < chars.len() && chars[i].is_whitespace() {
             i += 1;
         }
-        if bytes.get(i) != Some(&b':') {
-            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+        if chars.get(i) != Some(&':') {
+            while i < chars.len() && !chars[i].is_whitespace() {
                 i += 1;
             }
             continue;
         }
         i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        while i < chars.len() && chars[i].is_whitespace() {
             i += 1;
         }
-        if bytes.get(i) != Some(&b'"') {
+        if chars.get(i) != Some(&'"') {
             continue;
         }
         i += 1;
         let mut value = String::new();
-        while i < bytes.len() {
-            let b = bytes[i];
-            if b == b'\\' && i + 1 < bytes.len() {
-                value.push(bytes[i + 1] as char);
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '\\' && i + 1 < chars.len() {
+                value.push(chars[i + 1]);
                 i += 2;
                 continue;
             }
-            if b == b'"' {
+            if c == '"' {
                 i += 1;
                 break;
             }
-            value.push(b as char);
+            value.push(c);
             i += 1;
         }
         if !key.is_empty() {
-            out.push((key.to_string(), value));
+            out.push((key, value));
         }
     }
     out

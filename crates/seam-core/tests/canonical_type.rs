@@ -3,7 +3,7 @@
 
 use seam_core::extract::extractor_for;
 use seam_core::index::Lang;
-use seam_core::ir::{sanitize_text, CanonicalType};
+use seam_core::ir::{canonical_name, sanitize_text, CanonicalType, Nullability};
 
 #[test]
 fn rust_nullability_and_containers_normalize() {
@@ -727,6 +727,195 @@ fn canonical_type_extreme_length_inputs_stay_deterministic() {
             assert!(!result.as_str().is_empty());
         }
     }
+}
+
+#[test]
+fn phase1_canonical_type_acronyms_and_edge_cases() {
+    // TypeScript: parenthesized unions, nested transparent wrappers, literals.
+    assert_eq!(
+        CanonicalType::from_ts("(string | null)[]"),
+        CanonicalType::Array
+    );
+    assert_eq!(
+        CanonicalType::from_ts("Array<string | null>"),
+        CanonicalType::Array
+    );
+    assert_eq!(
+        CanonicalType::from_ts("null | string"),
+        CanonicalType::String
+    );
+    assert_eq!(
+        CanonicalType::from_ts("Readonly<Readonly<string>>"),
+        CanonicalType::String
+    );
+    assert_eq!(
+        CanonicalType::from_ts("ReadonlyArray<string>"),
+        CanonicalType::Array
+    );
+    assert_eq!(CanonicalType::from_ts("true"), CanonicalType::Boolean);
+    assert_eq!(
+        CanonicalType::from_ts("false | null"),
+        CanonicalType::Boolean
+    );
+    assert_eq!(CanonicalType::from_ts("1.5"), CanonicalType::Number);
+
+    // Python: Annotated wrapping Optional, dotted module-qualified types.
+    assert_eq!(
+        CanonicalType::from_python("Annotated[Optional[str], Field(alias='x')]"),
+        CanonicalType::String
+    );
+    assert_eq!(
+        CanonicalType::from_python("Annotated[dict[str, int], Field()]"),
+        CanonicalType::Object
+    );
+    assert_eq!(
+        CanonicalType::from_python("datetime.datetime"),
+        CanonicalType::String
+    );
+    assert_eq!(
+        CanonicalType::from_python("decimal.Decimal"),
+        CanonicalType::Number
+    );
+    assert_eq!(
+        CanonicalType::from_python("uuid.UUID"),
+        CanonicalType::String
+    );
+    assert_eq!(
+        CanonicalType::from_python("typing.List[str]"),
+        CanonicalType::Array
+    );
+    assert_eq!(
+        CanonicalType::from_python("typing.Dict[str, int]"),
+        CanonicalType::Object
+    );
+    assert_eq!(
+        CanonicalType::from_python("typing.Optional[str]"),
+        CanonicalType::String
+    );
+
+    // Rust: lifetimes, paths, Cow.
+    assert_eq!(CanonicalType::from_rust("&'a str"), CanonicalType::String);
+    assert_eq!(
+        CanonicalType::from_rust("&'a mut String"),
+        CanonicalType::String
+    );
+    assert_eq!(
+        CanonicalType::from_rust("uuid::Uuid"),
+        CanonicalType::String
+    );
+    assert_eq!(
+        CanonicalType::from_rust("chrono::DateTime<Utc>"),
+        CanonicalType::String
+    );
+    assert_eq!(
+        CanonicalType::from_rust("chrono::NaiveDateTime"),
+        CanonicalType::String
+    );
+    assert_eq!(
+        CanonicalType::from_rust("rust_decimal::Decimal"),
+        CanonicalType::Number
+    );
+    assert_eq!(
+        CanonicalType::from_rust("bigdecimal::BigDecimal"),
+        CanonicalType::Number
+    );
+    assert_eq!(
+        CanonicalType::from_rust("Cow<'_, str>"),
+        CanonicalType::String
+    );
+    assert_eq!(
+        CanonicalType::from_rust("std::option::Option<String>"),
+        CanonicalType::String
+    );
+
+    // Go: repeated pointers and package-qualified primitives.
+    assert_eq!(CanonicalType::from_go("**int"), CanonicalType::Number);
+    assert_eq!(CanonicalType::from_go("time.Time"), CanonicalType::String);
+    assert_eq!(CanonicalType::from_go("*uuid.UUID"), CanonicalType::String);
+}
+
+#[test]
+fn phase1_nullability_detection_consistency() {
+    assert_eq!(
+        Nullability::from_type_annotation("rust", "std::option::Option<String>"),
+        Nullability::Optional
+    );
+    assert_eq!(
+        Nullability::from_type_annotation("rust", "&Option<String>"),
+        Nullability::Optional
+    );
+    assert_eq!(
+        Nullability::from_type_annotation("ts", "null | string"),
+        Nullability::Optional
+    );
+    assert_eq!(
+        Nullability::from_type_annotation("ts", "Array<string | null>"),
+        Nullability::Required
+    );
+    assert_eq!(
+        Nullability::from_type_annotation("python", "Union[str, None]"),
+        Nullability::Optional
+    );
+    assert_eq!(
+        Nullability::from_type_annotation("python", "typing.Optional[str]"),
+        Nullability::Optional
+    );
+    assert_eq!(
+        Nullability::from_type_annotation("python", "Annotated[Optional[str], Field()]"),
+        Nullability::Optional
+    );
+    assert_eq!(
+        Nullability::from_type_annotation("go", "**int"),
+        Nullability::Optional
+    );
+}
+
+#[test]
+fn phase1_canonical_name_and_field_matching_handle_acronyms() {
+    assert_eq!(canonical_name("APIKey"), "api_key");
+    assert_eq!(canonical_name("api_key"), "api_key");
+    assert_eq!(canonical_name("userID"), "user_id");
+    assert_eq!(canonical_name("user_id"), "user_id");
+    assert_eq!(canonical_name("HTTPServerURL"), "http_server_url");
+    assert_eq!(canonical_name("http_server_url"), "http_server_url");
+
+    // Producer/consumer field matching through the real diff engine.
+    use seam_core::diff;
+    use seam_core::ir::{ContractNode, NodeKind};
+    let mut nodes = vec![
+        ContractNode::new(
+            NodeKind::Column,
+            "prisma",
+            "prisma/schema.prisma",
+            1,
+            "users.user_id".into(),
+            "present".into(),
+            "Int".into(),
+        ),
+        ContractNode::new(
+            NodeKind::JsonField,
+            "ts",
+            "web/src/types.ts",
+            1,
+            "User.userId".into(),
+            "interface".into(),
+            "number".into(),
+        ),
+    ];
+    // Matching snake_case/camelCase fields must not produce FIELD_REMOVED.
+    assert!(
+        diff::verify(&nodes).is_empty(),
+        "camelCase field names must match: {:?}",
+        diff::verify(&nodes)
+    );
+    // Sanity check: a genuinely different field is reported.
+    nodes[1].name = "User.displayName".into();
+    assert!(!diff::verify(&nodes).is_empty());
+
+    // Acronym-cased wire names remain distinct (`avatarURL` ≠ `avatar_url`).
+    nodes[0].name = "users.avatar_url".into();
+    nodes[1].name = "User.avatarURL".into();
+    assert!(!diff::verify(&nodes).is_empty());
 }
 
 #[test]

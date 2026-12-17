@@ -14,10 +14,12 @@ fn is_shared_type_file(file: &str) -> bool {
         || path.contains("/packages/shared/")
         || path.contains("/common/")
         || path.contains("/types/")
+        || path.contains("/@shared/")
         || path.starts_with("shared/")
         || path.starts_with("packages/shared/")
         || path.starts_with("common/")
         || path.starts_with("types/")
+        || path.starts_with("@shared/")
 }
 
 fn ref_sort_key(r: &Option<NodeRef>) -> (&str, u32, &str) {
@@ -912,7 +914,10 @@ fn snake_to_camel(s: &str) -> String {
     result
 }
 
-/// Convert camelCase to snake_case (e.g., "avatarUrl" -> "avatar_url")
+/// Convert camelCase to snake_case (e.g., "avatarUrl" -> "avatar_url").
+/// Consecutive uppercase acronym runs are intentionally not collapsed here:
+/// `avatarURL` is wire-distinct from `avatar_url`, and only the plain
+/// camelCase <-> snake_case mapping is treated as equivalent.
 fn camel_to_snake(s: &str) -> String {
     let mut result = String::new();
     for c in s.chars() {
@@ -928,14 +933,16 @@ fn camel_to_snake(s: &str) -> String {
     result
 }
 
-/// Check if two field names match across snake_case/camelCase boundary
+/// Check if two field names match across snake_case/camelCase boundary in
+/// either direction (`user_id` ↔ `userId`).
 fn field_names_match(producer_field: &str, consumer_field: &str) -> bool {
     if producer_field == consumer_field {
         return true;
     }
-    // Try snake_case <-> camelCase conversion
     snake_to_camel(producer_field) == consumer_field
         || camel_to_snake(consumer_field) == producer_field
+        || snake_to_camel(consumer_field) == producer_field
+        || camel_to_snake(producer_field) == consumer_field
 }
 
 /// Match a producer schema/message name to a consumer schema name. Runtime

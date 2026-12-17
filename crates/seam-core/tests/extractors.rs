@@ -10011,3 +10011,127 @@ fn adversarial_handles_content_sniffing_edge_cases() {
     )
     .is_empty());
 }
+
+#[test]
+fn go_route_groups_chi_raw_literals_and_utf8_tags() {
+    let src = r#"
+package main
+
+type User struct {
+    Name  string `desc:"héllo" json:"café"`
+    Email string `json:"email,omitempty"`
+}
+
+func routes(r *gin.Engine) {
+    api := r.Group("/api")
+    orders := api.Group("/orders")
+    orders.Get("/v1", listOrders)
+    r.Route("/admin", func(r chi.Router) {
+        r.Post("/users", createUser)
+    })
+    r.Get(`/raw/path`, rawHandler)
+    key := os.Getenv(`RAW_ENV_KEY`)
+    _ = key
+}
+"#;
+    let nodes = extract_file("main.go", src);
+    let routes: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Route)
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(
+        routes.contains(&"GET /api/orders/v1"),
+        "nested group route missing: {routes:?}"
+    );
+    assert!(
+        routes.contains(&"POST /admin/users"),
+        "closure Route group missing: {routes:?}"
+    );
+    assert!(routes.contains(&"GET /raw/path"), "raw route: {routes:?}");
+    let fields: Vec<(&str, &str)> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::JsonField)
+        .map(|n| (n.name.as_str(), n.detail.as_str()))
+        .collect();
+    assert!(
+        fields.contains(&("User.café", "string")),
+        "utf8 json tag corrupted: {fields:?}"
+    );
+    assert!(
+        fields.contains(&("User.email", "string")),
+        "fields: {fields:?}"
+    );
+    assert!(
+        nodes
+            .iter()
+            .any(|n| n.kind == NodeKind::EnvRead && n.name == "RAW_ENV_KEY"),
+        "raw-string env read missing"
+    );
+}
+
+#[test]
+fn prisma_enums_strings_and_comments_do_not_corrupt_blocks() {
+    let src = r#"
+enum Role {
+  USER
+  ADMIN // trailing
+}
+
+model User {
+  id    Int    @id
+  role  Role   @map("user_role")
+  tags  Role[]
+  note  String @default("a } brace")
+  email String
+  // fakeField String @map("fake")
+  @@map("users")
+}
+"#;
+    let nodes = extract_file("prisma/schema.prisma", src);
+    let cols: Vec<(&str, &str)> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Column)
+        .map(|n| (n.name.as_str(), n.detail.as_str()))
+        .collect();
+    assert!(
+        cols.contains(&("users.user_role", "String")),
+        "enum field should canonicalize to String: {cols:?}"
+    );
+    assert!(
+        cols.contains(&("users.tags", "String[]")),
+        "enum list should canonicalize to String[]: {cols:?}"
+    );
+    assert!(
+        cols.contains(&("users.email", "String")),
+        "brace inside string broke block_end: {cols:?}"
+    );
+    assert!(
+        cols.iter().all(|(name, _)| *name != "users.fakefield"),
+        "comment leaked field: {cols:?}"
+    );
+}
+
+#[test]
+fn env_compose_inline_and_quoted_entries() {
+    let yml = r#"
+services:
+  api:
+    environment: ["A=1,2", 'B=x,y', C=3]
+  worker:
+    environment:
+      - "D=quoted"
+      - 'E=1'
+      - F
+      - G: inline
+"#;
+    let nodes = extract_file("docker-compose.yml", yml);
+    let keys: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::EnvKey)
+        .map(|n| n.name.as_str())
+        .collect();
+    for expected in ["A", "B", "C", "D", "E", "F", "G"] {
+        assert!(keys.contains(&expected), "missing {expected} in {keys:?}");
+    }
+}
