@@ -12,7 +12,7 @@
 //! lowercased model name). Regex-based like the SQL extractor: dependable for
 //! schema files and cheap to run per edit.
 
-use crate::extract::util::line_of;
+use crate::extract::util::{line_of, IgnoreLines};
 use crate::extract::ContractExtractor;
 use crate::index::Lang;
 use crate::ir::{ContractNode, NodeKind};
@@ -108,6 +108,61 @@ fn block_end(text: &str, open: usize) -> usize {
     text.len()
 }
 
+/// Blank out `//` line comments and `/* ... */` block comments while preserving
+/// byte offsets and newlines, so line numbers and `seam-ignore` anchoring stay
+/// exact. String literals are preserved verbatim so a `//` inside a default
+/// value never truncates a field.
+fn strip_prisma_comments(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut buf = bytes.to_vec();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                buf[i] = b' ';
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            buf[i] = b' ';
+            buf[i + 1] = b' ';
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    buf[i] = b' ';
+                    buf[i + 1] = b' ';
+                    i += 2;
+                    break;
+                }
+                if bytes[i] != b'\n' {
+                    buf[i] = b' ';
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    String::from_utf8(buf).unwrap_or_else(|_| text.to_string())
+}
+
 /// Collect the names of declared `enum` types (not their members): enum-typed
 /// model fields are persisted/serialized as strings on the wire.
 fn enum_names(text: &str) -> HashSet<String> {
@@ -120,25 +175,38 @@ fn enum_names(text: &str) -> HashSet<String> {
 }
 
 pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
-    let models: Vec<&str> = RE_MODEL
-        .captures_iter(text)
+    // Comments are blanked (offsets preserved) before any regex runs, so a
+    // commented-out `model`/field never becomes a contract and an `@map(...)`
+    // mentioned in a trailing comment never renames a column.
+    let clean = strip_prisma_comments(text);
+    let ignores = IgnoreLines::parse(text);
+    let models: Vec<String> = RE_MODEL
+        .captures_iter(&clean)
         .iter()
-        .map(|cap| group(cap, 1))
+        .map(|cap| group(cap, 1).to_string())
         .collect();
-    let enums = enum_names(text);
-    for cap in RE_MODEL.captures_iter(text) {
+    let enums = enum_names(&clean);
+    for cap in RE_MODEL.captures_iter(&clean) {
         let model = group(&cap, 1);
         let open = group_end(&cap, 0).saturating_sub(1); // position of '{'
-        let end = block_end(text, open);
-        let body = &text[open + 1..end];
+        let end = block_end(&clean, open);
+        let body = &clean[open + 1..end];
         let table = RE_TABLE_MAP
             .captures(body)
             .map(|c| group(&c, 1).to_lowercase())
             .unwrap_or_else(|| model.to_lowercase());
         let line = line_of(text, group_start(&cap, 0));
+        if ignores.is_ignored(line) {
+            continue;
+        }
         for fcap in RE_FIELD.captures_iter(body) {
             let field = group(&fcap, 1);
-            let fline = line_of(text, open + 1 + group_start(&fcap, 0));
+            // Anchor on the field name itself: `^\s*` can swallow the newline
+            // that precedes it, so the match start is not the field's line.
+            let fline = line_of(text, open + 1 + group_start(&fcap, 1));
+            if ignores.is_ignored(fline) {
+                continue;
+            }
             // skip block attributes (@@...) — RE_FIELD requires an identifier then a
             // type token, which @@ lines don't match, but be explicit anyway
             if RE_BLOCK_ATTR.is_match(group(&fcap, 0)) {
@@ -153,7 +221,9 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
             let base_ty = ty.trim_end_matches('?');
             let elem_ty = base_ty.trim_end_matches("[]");
             // relation fields point at another model and have no DB column
-            if rest.contains("@relation") || models.contains(&base_ty) || models.contains(&elem_ty)
+            if rest.contains("@relation")
+                || models.iter().any(|m| m == base_ty)
+                || models.iter().any(|m| m == elem_ty)
             {
                 continue;
             }

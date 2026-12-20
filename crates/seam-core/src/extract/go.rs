@@ -497,6 +497,11 @@ fn expand_struct_fields(
             continue;
         }
         for go_name in &field.names {
+            // Unexported fields are never serialized by encoding/json and are
+            // ignored by GORM/sqlc, even when they carry a tag.
+            if !is_exported(go_name) {
+                continue;
+            }
             let Some(wire) = resolve_wire_name(go_name, field.tag.as_deref()) else {
                 continue;
             };
@@ -624,6 +629,15 @@ fn json_tag_name(tag: &str) -> Option<Option<String>> {
 
 fn json_tag_skips(tag: &str) -> bool {
     matches!(json_tag_name(tag), Some(None))
+}
+
+/// Go's visibility rule: a field is serialized only when its name starts with
+/// an uppercase letter.
+fn is_exported(name: &str) -> bool {
+    name.chars()
+        .next()
+        .map(|c| c.is_uppercase())
+        .unwrap_or(false)
 }
 
 fn resolve_wire_name(go_name: &str, tag: Option<&str>) -> Option<String> {

@@ -285,6 +285,28 @@ fn ir_type(schema: &Value) -> String {
     if let Some(values) = schema.get("enum").and_then(Value::as_list) {
         return infer_enum_type(values);
     }
+    // Composition without an explicit `type`: `allOf: [{$ref: X}]` is the
+    // standard way to attach a description or `nullable` to a reference, and
+    // `oneOf`/`anyOf` of one non-null member behaves the same way.
+    for key in ["allOf", "oneOf", "anyOf"] {
+        if let Some(members) = schema.get(key).and_then(Value::as_list) {
+            let mut resolved: Option<String> = None;
+            for member in members {
+                let ty = ir_type(member);
+                if ty == "null" || ty.is_empty() {
+                    continue;
+                }
+                match &resolved {
+                    None => resolved = Some(ty),
+                    Some(existing) if *existing == ty => {}
+                    Some(_) => return "unknown".to_string(),
+                }
+            }
+            if let Some(ty) = resolved {
+                return ty;
+            }
+        }
+    }
     "unknown".to_string()
 }
 
@@ -637,6 +659,74 @@ fn yaml_lines(text: &str) -> Vec<YLine> {
             content: content.to_string(),
             line: line_no,
         });
+    }
+    fold_yaml_continuations(out)
+}
+
+/// True when `s` leaves a flow collection (`[` / `{`) open outside quoted
+/// scalars, so the value continues on the following lines.
+fn flow_is_open(s: &str) -> bool {
+    let mut depth = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    for c in s.chars() {
+        match c {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '[' | '{' if !in_single && !in_double => depth += 1,
+            ']' | '}' if !in_single && !in_double => depth -= 1,
+            _ => {}
+        }
+    }
+    depth > 0
+}
+
+/// The inline scalar value of a line, or `None` when the line opens a nested
+/// block (no value after `:`), starts a block scalar (`|` / `>`), or is a list
+/// item that begins an inline map (`- key: value`).
+fn inline_scalar_value(content: &str) -> Option<&str> {
+    if is_list_item(content) {
+        let after = content.trim_start_matches('-').trim();
+        if after.is_empty() || split_key(after).is_some() {
+            return None;
+        }
+        return Some(after);
+    }
+    let (_, rest) = split_key(content)?;
+    let rest = rest.trim();
+    if rest.is_empty() || rest.starts_with('|') || rest.starts_with('>') {
+        return None;
+    }
+    Some(rest)
+}
+
+/// Fold YAML continuation lines into the line they belong to.
+///
+/// A plain scalar may wrap onto more-indented lines, and a flow collection may
+/// span lines:
+///
+/// ```yaml
+/// description: this is a
+///   multi-line description
+/// required: [id,
+///   email]
+/// ```
+///
+/// Without folding, the continuation line is parsed as its own entry, `split_key`
+/// fails on it, and the whole document collapses to zero nodes.
+fn fold_yaml_continuations(lines: Vec<YLine>) -> Vec<YLine> {
+    let mut out: Vec<YLine> = Vec::new();
+    for line in lines {
+        if let Some(prev) = out.last_mut() {
+            if line.indent > prev.indent
+                && (flow_is_open(&prev.content) || inline_scalar_value(&prev.content).is_some())
+            {
+                prev.content.push(' ');
+                prev.content.push_str(&line.content);
+                continue;
+            }
+        }
+        out.push(line);
     }
     out
 }

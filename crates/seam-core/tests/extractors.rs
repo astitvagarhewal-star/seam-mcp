@@ -10135,3 +10135,412 @@ services:
         assert!(keys.contains(&expected), "missing {expected} in {keys:?}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Extractor hardening regressions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prisma_block_comment_model_is_not_extracted() {
+    let src = "/*\nmodel Fake {\n  id Int\n}\n*/\nmodel User {\n  id Int @id\n  email String\n}\n";
+    let nodes = extract_file("prisma/schema.prisma", src);
+    let cols: Vec<_> = nodes.iter().map(|n| n.name.as_str()).collect();
+    assert!(
+        !cols.iter().any(|n| n.starts_with("fake.")),
+        "commented-out model leaked: {cols:?}"
+    );
+    assert!(cols.contains(&"user.id"), "got: {cols:?}");
+    assert!(cols.contains(&"user.email"), "got: {cols:?}");
+}
+
+#[test]
+fn prisma_map_inside_trailing_comment_is_ignored() {
+    let src = "model User {\n  id Int @id\n  email String // @map(\"wrong\")\n}\n";
+    let nodes = extract_file("prisma/schema.prisma", src);
+    let cols: Vec<_> = nodes.iter().map(|n| n.name.as_str()).collect();
+    assert!(cols.contains(&"user.email"), "got: {cols:?}");
+    assert!(
+        !cols.iter().any(|n| n.contains("wrong")),
+        "comment @map leaked: {cols:?}"
+    );
+}
+
+#[test]
+fn prisma_field_line_numbers_anchor_on_field_name() {
+    let src = "model User {\n  id Int @id\n  email String\n}\n";
+    let nodes = extract_file("prisma/schema.prisma", src);
+    let email = nodes
+        .iter()
+        .find(|n| n.name == "user.email")
+        .expect("email column");
+    assert_eq!(email.line, 3, "field line should be the field's own line");
+    let id = nodes
+        .iter()
+        .find(|n| n.name == "user.id")
+        .expect("id column");
+    assert_eq!(id.line, 2);
+}
+
+#[test]
+fn prisma_seam_ignore_suppresses_field_and_model() {
+    let src = "model User {\n  id Int @id\n  // seam-ignore\n  passwordHash String\n  email String\n}\n// seam-ignore\nmodel Audit {\n  id Int @id\n}\n";
+    let nodes = extract_file("prisma/schema.prisma", src);
+    let cols: Vec<_> = nodes.iter().map(|n| n.name.as_str()).collect();
+    assert!(cols.contains(&"user.id"), "got: {cols:?}");
+    assert!(cols.contains(&"user.email"), "got: {cols:?}");
+    assert!(
+        !cols.iter().any(|n| n.contains("password")),
+        "ignored field leaked: {cols:?}"
+    );
+    assert!(
+        !cols.iter().any(|n| n.starts_with("audit.")),
+        "ignored model leaked: {cols:?}"
+    );
+}
+
+#[test]
+fn openapi_yaml_multiline_plain_scalar_does_not_truncate_document() {
+    let src = "openapi: 3.0.0\ninfo:\n  title: Shop\n  description: this is a\n    multi-line description\ncomponents:\n  schemas:\n    User:\n      type: object\n      required: [id]\n      properties:\n        id:\n          type: string\n        email:\n          type: string\n";
+    let nodes = extract_file("openapi.yaml", src);
+    let names: Vec<_> = nodes.iter().map(|n| n.name.as_str()).collect();
+    assert!(names.contains(&"User.id"), "got: {names:?}");
+    assert!(names.contains(&"User.email"), "got: {names:?}");
+}
+
+#[test]
+fn openapi_yaml_wrapped_flow_sequence_keeps_required_list() {
+    let src = "openapi: 3.0.0\ncomponents:\n  schemas:\n    User:\n      type: object\n      required: [id,\n        email]\n      properties:\n        id:\n          type: string\n        email:\n          type: string\n";
+    let nodes = extract_file("openapi.yaml", src);
+    let id = nodes
+        .iter()
+        .find(|n| n.name == "User.id")
+        .expect("id field");
+    let email = nodes
+        .iter()
+        .find(|n| n.name == "User.email")
+        .expect("email field");
+    assert_eq!(id.detail, "string", "required field must not be nullable");
+    assert_eq!(
+        email.detail, "string",
+        "wrapped required entry must be honored"
+    );
+}
+
+#[test]
+fn ts_interface_extends_promotes_base_fields() {
+    let src = "export interface Base { id: string; createdAt: string; }\nexport interface User extends Base { email: string; }\n";
+    let nodes = extract_file("web/types.ts", src);
+    let names: Vec<_> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::JsonField)
+        .map(|n| n.name.as_str())
+        .collect();
+    for expected in ["User.email", "User.id", "User.createdAt"] {
+        assert!(names.contains(&expected), "missing {expected} in {names:?}");
+    }
+}
+
+#[test]
+fn ts_interface_extends_reports_removed_inherited_field() {
+    use seam_core::diff;
+    use seam_core::ir::MismatchKind;
+    let mut nodes = extract_file(
+        "web/types.ts",
+        "export interface Base { id: string; }\nexport interface User extends Base { email: string; }\n",
+    );
+    nodes.extend(extract_file(
+        "src/user.rs",
+        "#[derive(Serialize)]\npub struct User { pub email: String }\n",
+    ));
+    let mm = diff::verify(&nodes);
+    assert!(
+        mm.iter()
+            .any(|m| m.kind == MismatchKind::FieldRemoved && m.message.contains("User.id")),
+        "inherited field removal should surface; got: {mm:?}"
+    );
+}
+
+#[test]
+fn ts_named_intersection_promotes_referenced_fields() {
+    let src =
+        "export interface Base { id: string; }\nexport type User = Base & { email: string };\n";
+    let nodes = extract_file("web/types.ts", src);
+    let names: Vec<_> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::JsonField)
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(names.contains(&"User.email"), "got: {names:?}");
+    assert!(names.contains(&"User.id"), "got: {names:?}");
+}
+
+#[test]
+fn ts_pick_utility_type_is_not_treated_as_inheritance() {
+    let src = "export interface Base { id: string; }\nexport type PickUser = Pick<Base, \"id\">;\n";
+    let nodes = extract_file("web/types.ts", src);
+    let names: Vec<_> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::JsonField)
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(names.contains(&"PickUser"), "got: {names:?}");
+    assert!(
+        !names.contains(&"PickUser.id"),
+        "Pick<> must not promote Base members wholesale: {names:?}"
+    );
+}
+
+#[test]
+fn ts_interface_extends_cycle_terminates() {
+    let src = "export interface A extends B { a: string; }\nexport interface B extends A { b: string; }\n";
+    let nodes = extract_file("web/types.ts", src);
+    let names: Vec<_> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::JsonField)
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(names.contains(&"A.a"), "got: {names:?}");
+    assert!(names.contains(&"A.b"), "got: {names:?}");
+    assert!(names.contains(&"B.a"), "got: {names:?}");
+    assert!(names.contains(&"B.b"), "got: {names:?}");
+}
+
+#[test]
+fn go_unexported_fields_are_not_serialized() {
+    let src = r##"
+package models
+
+type Order struct {
+    ID       string `json:"id"`
+    internal string `json:"internal"`
+    secret   string `json:"secret"`
+    Total    float64 `json:"total"`
+}
+"##;
+    let nodes = extract_file("models/order.go", src);
+    assert_eq!(go_field(&nodes, "Order.id").detail, "string");
+    assert_eq!(go_field(&nodes, "Order.total").detail, "float64");
+    assert_absent(&nodes, "Order.internal");
+    assert_absent(&nodes, "Order.secret");
+}
+
+#[test]
+fn go_unexported_fields_are_not_promoted_from_embedded_structs() {
+    let src = r##"
+package models
+
+type base struct {
+    id string `json:"id"`
+}
+type Order struct {
+    base
+    Total float64 `json:"total"`
+}
+"##;
+    let nodes = extract_file("models/order.go", src);
+    assert_eq!(go_field(&nodes, "Order.total").detail, "float64");
+    assert_absent(&nodes, "Order.id");
+}
+
+#[test]
+fn python_subclass_of_local_model_inherits_fields() {
+    let src = r##"
+from pydantic import BaseModel
+
+class Base(BaseModel):
+    id: str
+    created_at: str
+
+class User(Base):
+    email: str
+"##;
+    let nodes = extract_file("app/models.py", src);
+    for expected in ["User.id", "User.created_at", "User.email"] {
+        assert!(
+            nodes.iter().any(|n| n.name == expected),
+            "missing {expected} in {:?}",
+            nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn python_multilevel_inheritance_and_override() {
+    let src = r##"
+from pydantic import BaseModel
+
+class Base(BaseModel):
+    id: str
+
+class User(Base):
+    id: int
+    email: str
+
+class Admin(User):
+    level: int
+"##;
+    let nodes = extract_file("app/models.py", src);
+    let admin_id: Vec<_> = nodes.iter().filter(|n| n.name == "Admin.id").collect();
+    assert_eq!(admin_id.len(), 1, "override must emit once");
+    assert_eq!(admin_id[0].detail, "int", "subclass override wins");
+    assert!(nodes.iter().any(|n| n.name == "Admin.email"));
+    assert!(nodes.iter().any(|n| n.name == "Admin.level"));
+}
+
+#[test]
+fn python_inheritance_cycle_terminates() {
+    let src = r##"
+from pydantic import BaseModel
+
+class A(BaseModel):
+    a: str
+
+class B(A):
+    b: str
+"##;
+    let nodes = extract_file("app/models.py", src);
+    assert!(nodes.iter().any(|n| n.name == "B.a"));
+    assert!(nodes.iter().any(|n| n.name == "B.b"));
+}
+
+#[test]
+fn python_plain_class_is_not_a_model() {
+    let src = r##"
+class Plain:
+    x: int
+"##;
+    let nodes = extract_file("app/models.py", src);
+    assert!(nodes.is_empty(), "plain class must not emit: {nodes:?}");
+}
+
+#[test]
+fn env_multiline_quoted_value_does_not_leak_inner_keys() {
+    let src = "PRIVATE_KEY=\"-----BEGIN KEY-----\nFOO=not_a_key\n-----END KEY-----\"\nREAL=1\n";
+    let nodes = extract_file(".env", src);
+    let keys: Vec<_> = nodes.iter().map(|n| n.name.as_str()).collect();
+    assert!(keys.contains(&"PRIVATE_KEY"), "got: {keys:?}");
+    assert!(keys.contains(&"REAL"), "got: {keys:?}");
+    assert!(
+        !keys.contains(&"FOO"),
+        "continuation line leaked as a key: {keys:?}"
+    );
+}
+
+#[test]
+fn env_single_line_quoted_value_still_extracted() {
+    let src = "QUOTED=\"hello world\"\nAFTER=1\n";
+    let nodes = extract_file(".env", src);
+    let keys: Vec<_> = nodes.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(keys, vec!["QUOTED", "AFTER"]);
+}
+
+#[test]
+fn ts_interface_extends_multiple_bases() {
+    let src = "export interface A { a: string; }\nexport interface B { b: string; }\nexport interface C extends A, B { c: string; }\n";
+    let nodes = extract_file("web/types.ts", src);
+    let names: Vec<_> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::JsonField)
+        .map(|n| n.name.as_str())
+        .collect();
+    for expected in ["C.a", "C.b", "C.c"] {
+        assert!(names.contains(&expected), "missing {expected} in {names:?}");
+    }
+}
+
+#[test]
+fn ts_inherited_fields_respect_seam_ignore() {
+    let src = "export interface Base {\n  id: string;\n  // seam-ignore\n  secret: string;\n}\nexport interface User extends Base {\n  email: string;\n}\n";
+    let nodes = extract_file("web/types.ts", src);
+    let names: Vec<_> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::JsonField)
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(names.contains(&"User.id"), "got: {names:?}");
+    assert!(names.contains(&"User.email"), "got: {names:?}");
+    assert!(
+        !names.contains(&"User.secret"),
+        "ignored base field leaked: {names:?}"
+    );
+}
+
+#[test]
+fn openapi_allof_single_member_resolves_type() {
+    let src = r##"{"openapi":"3.0.0","components":{"schemas":{"User":{"type":"object","required":["score"],"properties":{"score":{"allOf":[{"type":"number"}],"nullable":true}}}}}}"##;
+    let nodes = extract_file("openapi.json", src);
+    let score = nodes
+        .iter()
+        .find(|n| n.name == "User.score")
+        .expect("score field");
+    assert_eq!(score.detail, "number | null");
+}
+
+#[test]
+fn openapi_allof_ref_resolves_reference_name() {
+    let src = r##"{"openapi":"3.0.0","components":{"schemas":{"Base":{"type":"object","properties":{"id":{"type":"string"}}},"User":{"type":"object","required":["ref"],"properties":{"ref":{"allOf":[{"$ref":"#/components/schemas/Base"}]}}}}}}"##;
+    let nodes = extract_file("openapi.json", src);
+    let field = nodes
+        .iter()
+        .find(|n| n.name == "User.ref")
+        .expect("ref field");
+    assert_eq!(field.detail, "Base");
+}
+
+#[test]
+fn openapi_mixed_oneof_stays_unknown() {
+    let src = r##"{"openapi":"3.0.0","components":{"schemas":{"User":{"type":"object","required":["mixed"],"properties":{"mixed":{"oneOf":[{"type":"string"},{"type":"number"}]}}}}}}"##;
+    let nodes = extract_file("openapi.json", src);
+    let field = nodes
+        .iter()
+        .find(|n| n.name == "User.mixed")
+        .expect("mixed field");
+    assert_eq!(field.detail, "unknown");
+}
+
+#[test]
+fn ts_enum_emits_enum_and_value_nodes() {
+    let src = "export enum Role {\n  ADMIN = \"admin\",\n  USER = \"user\",\n}\n";
+    let nodes = extract_file("web/types.ts", src);
+    let role = nodes
+        .iter()
+        .find(|n| n.name == "Role" && n.shape == "enum")
+        .expect("enum node");
+    assert_eq!(role.detail, "ADMIN|USER");
+    for member in ["Role.ADMIN", "Role.USER"] {
+        let node = nodes
+            .iter()
+            .find(|n| n.name == member && n.detail == "enum_value")
+            .unwrap_or_else(|| panic!("missing enum value {member}"));
+        assert_eq!(node.shape, "Role");
+    }
+}
+
+#[test]
+fn ts_enum_respects_seam_ignore() {
+    let src =
+        "export enum Role {\n  ADMIN = \"admin\",\n  // seam-ignore\n  HIDDEN = \"hidden\",\n}\n";
+    let nodes = extract_file("web/types.ts", src);
+    let names: Vec<_> = nodes.iter().map(|n| n.name.as_str()).collect();
+    assert!(names.contains(&"Role.ADMIN"), "got: {names:?}");
+    assert!(
+        !names.contains(&"Role.HIDDEN"),
+        "ignored enum member leaked: {names:?}"
+    );
+    let role = nodes
+        .iter()
+        .find(|n| n.name == "Role" && n.shape == "enum")
+        .expect("enum node");
+    assert_eq!(role.detail, "ADMIN");
+}
+
+#[test]
+fn ts_const_enum_is_extracted() {
+    let src = "const enum Flags { A = 1, B = 2 }\n";
+    let nodes = extract_file("web/types.ts", src);
+    let flags = nodes
+        .iter()
+        .find(|n| n.name == "Flags" && n.shape == "enum")
+        .expect("const enum node");
+    assert_eq!(flags.detail, "A|B");
+}

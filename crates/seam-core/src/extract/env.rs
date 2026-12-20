@@ -31,8 +31,17 @@ impl ContractExtractor for EnvExtractor {
 
 /// `.env` / `.env.example`: KEY=VALUE lines (values are never stored — secrets stay out of the index).
 pub fn extract_env_file(file: &str, text: &str, out: &mut Vec<ContractNode>) {
+    // A quoted value may span lines (PEM keys, JSON blobs). Track the open
+    // quote so the continuation lines are not mistaken for `KEY=value` pairs.
+    let mut open_quote: Option<char> = None;
     for (i, line) in text.lines().enumerate() {
         let line = line.trim();
+        if let Some(quote) = open_quote {
+            if line.ends_with(quote) {
+                open_quote = None;
+            }
+            continue;
+        }
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -42,9 +51,23 @@ pub fn extract_env_file(file: &str, text: &str, out: &mut Vec<ContractNode>) {
         };
         // Split at the FIRST '='; the value half is dropped right here and is
         // never stored in SQLite nor returned in any tool output.
-        let Some((key, _value)) = line.split_once('=') else {
+        let Some((key, value)) = line.split_once('=') else {
             continue;
         };
+        let value = value.trim_start();
+        if let Some(quote) = value.chars().next().filter(|c| *c == '"' || *c == '\'') {
+            // Only treat this as a multi-line value when a later line actually
+            // closes the quote; a stray unterminated quote must not swallow the
+            // rest of the file.
+            if (value.len() < 2 || !value[1..].ends_with(quote))
+                && text
+                    .lines()
+                    .skip(i + 1)
+                    .any(|l| l.trim_end().ends_with(quote))
+            {
+                open_quote = Some(quote);
+            }
+        }
         let key = key.trim().trim_matches(|c| c == '"' || c == '\'');
         if RE_ENV_KEY.is_match(key) {
             out.push(ContractNode::new(

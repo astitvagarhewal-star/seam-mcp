@@ -90,27 +90,16 @@ pub fn extract(file: &str, text: &str, lang: Lang, out: &mut Vec<ContractNode>) 
             out,
         )
     });
+    let mut ts_types: Vec<TsTypeDecl> = Vec::new();
     run_query(&language, root, bytes, "(interface_declaration) @i", |n| {
-        handle_object_type(
-            file,
-            lang_str,
-            text,
-            n.child_by_field_name("name"),
-            n.child_by_field_name("body"),
-            "interface",
-            out,
-        )
+        collect_ts_type_decl(text, n, "interface", &mut ts_types)
     });
     run_query(&language, root, bytes, "(type_alias_declaration) @t", |n| {
-        handle_object_type(
-            file,
-            lang_str,
-            text,
-            n.child_by_field_name("name"),
-            n.child_by_field_name("value"),
-            "type",
-            out,
-        )
+        collect_ts_type_decl(text, n, "type", &mut ts_types)
+    });
+    emit_ts_types(file, lang_str, text, &ts_types, out);
+    run_query(&language, root, bytes, "(enum_declaration) @e", |n| {
+        emit_ts_enum(file, lang_str, text, n, out)
     });
     run_query(&language, root, bytes, "(member_expression) @m", |n| {
         handle_member(file, lang_str, text, n, out)
@@ -1605,46 +1594,227 @@ fn url_path(node: &Node, bytes: &[u8]) -> Option<String> {
     }
 }
 
-fn handle_object_type(
-    file: &str,
-    lang: &str,
-    text: &str,
-    name_node: Option<Node>,
-    body_node: Option<Node>,
-    shape: &str,
-    out: &mut Vec<ContractNode>,
-) {
+/// Emit a TypeScript `enum` as an `enum` node plus one `enum_value` per
+/// member, matching the proto/GraphQL/SQL convention. The joined member list
+/// lives in the enum node's `detail`, so an enum-typed field stays traceable.
+fn emit_ts_enum(file: &str, lang: &str, text: &str, node: Node, out: &mut Vec<ContractNode>) {
     let bytes = text.as_bytes();
-    let Some(name_node) = name_node else { return };
+    let Some(name_node) = node.child_by_field_name("name") else {
+        return;
+    };
     let name = text_of(name_node, bytes);
-    let Some(body) = body_node else { return };
-    let line = name_node.start_position().row as u32 + 1;
+    if name.is_empty() {
+        return;
+    }
+    let line = node.start_position().row as u32 + 1;
+    let ignores = IgnoreLines::parse(text);
+    if ignores.is_ignored(line) {
+        return;
+    }
+    let Some(body) = node.child_by_field_name("body") else {
+        return;
+    };
+    let mut members: Vec<(String, u32)> = Vec::new();
+    let mut cursor = body.walk();
+    for child in body.children(&mut cursor) {
+        let member = match child.kind() {
+            "enum_assignment" => child
+                .child_by_field_name("name")
+                .map(|n| text_of(n, bytes))
+                .unwrap_or_default(),
+            "property_identifier" => text_of(child, bytes),
+            _ => continue,
+        };
+        if member.is_empty() {
+            continue;
+        }
+        let member_line = child.start_position().row as u32 + 1;
+        if ignores.is_ignored(member_line) {
+            continue;
+        }
+        members.push((member, member_line));
+    }
+    if members.is_empty() {
+        return;
+    }
+    let joined = members
+        .iter()
+        .map(|(m, _)| m.as_str())
+        .collect::<Vec<_>>()
+        .join("|");
     out.push(ContractNode::new(
         NodeKind::JsonField,
         lang,
         file,
         line,
         name.clone(),
-        shape.to_string(),
-        String::new(),
+        "enum".to_string(),
+        joined,
     ));
-    let mut fields = Vec::new();
-    collect_ts_properties(body, bytes, &mut fields);
+    for (member, member_line) in members {
+        out.push(ContractNode::new(
+            NodeKind::JsonField,
+            lang,
+            file,
+            member_line,
+            format!("{name}.{member}"),
+            name.clone(),
+            "enum_value".to_string(),
+        ));
+    }
+}
+
+struct TsTypeDecl {
+    name: String,
+    shape: String,
+    line: u32,
+    fields: Vec<(u32, String, String)>,
+    /// Named types this declaration inherits from (`extends Base` / `Base & {...}`).
+    bases: Vec<String>,
+}
+
+fn collect_ts_type_decl(text: &str, node: Node, shape: &str, acc: &mut Vec<TsTypeDecl>) {
+    let bytes = text.as_bytes();
+    let Some(name_node) = node.child_by_field_name("name") else {
+        return;
+    };
+    let name = text_of(name_node, bytes);
+    let body = if shape == "interface" {
+        node.child_by_field_name("body")
+    } else {
+        node.child_by_field_name("value")
+    };
+    let Some(body) = body else { return };
+    let mut raw_fields = Vec::new();
+    collect_ts_properties(body, bytes, &mut raw_fields);
+    let fields = raw_fields
+        .into_iter()
+        .filter(|(_, fname, _)| !fname.is_empty())
+        .map(|(n, fname, fty)| (n.start_position().row as u32 + 1, fname, fty))
+        .collect();
+    let mut bases = Vec::new();
+    if shape == "interface" {
+        // `extends Base, Other` lives in a sibling `extends_type_clause`.
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if child.kind() == "extends_type_clause" {
+                collect_base_names(child, bytes, &mut bases);
+            }
+        }
+    } else {
+        collect_base_names(body, bytes, &mut bases);
+    }
+    acc.push(TsTypeDecl {
+        name,
+        shape: shape.to_string(),
+        line: name_node.start_position().row as u32 + 1,
+        fields,
+        bases,
+    });
+}
+
+/// Collect referenced type names from an `extends` clause or an intersection.
+/// Generic wrappers that only reshape the base (`Partial<T>`, `Required<T>`,
+/// `Readonly<T>`) are unwrapped; other generics (`Pick<...>`, `Omit<...>`) are
+/// skipped because their member set cannot be derived from the name alone.
+fn collect_base_names(node: Node, bytes: &[u8], acc: &mut Vec<String>) {
+    match node.kind() {
+        "type_identifier" => {
+            let name = text_of(node, bytes);
+            if !name.is_empty() {
+                acc.push(name);
+            }
+        }
+        "generic_type" => {
+            // Only transparent reshapers promote their argument's members.
+            // `Pick<...>` / `Omit<...>` change the member set, so they are
+            // skipped rather than treated as inheritance.
+            let head = node
+                .child_by_field_name("name")
+                .map(|n| text_of(n, bytes))
+                .unwrap_or_default();
+            if matches!(head.as_str(), "Partial" | "Required" | "Readonly") {
+                if let Some(args) = node.child_by_field_name("type_arguments") {
+                    collect_base_names(args, bytes, acc);
+                }
+            }
+        }
+        "extends_type_clause" | "intersection_type" | "type_arguments" | "parenthesized_type" => {
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                collect_base_names(child, bytes, acc);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn emit_ts_types(
+    file: &str,
+    lang: &str,
+    text: &str,
+    decls: &[TsTypeDecl],
+    out: &mut Vec<ContractNode>,
+) {
     let ignores = IgnoreLines::parse(text);
-    for (node, fname, fty) in fields {
-        if fname.is_empty() || ignores.is_ignored(node.start_position().row as u32 + 1) {
+    for decl in decls {
+        if decl.name.is_empty() || ignores.is_ignored(decl.line) {
             continue;
         }
         out.push(ContractNode::new(
             NodeKind::JsonField,
             lang,
             file,
-            node.start_position().row as u32 + 1,
-            format!("{name}.{fname}"),
-            name.clone(),
-            fty,
+            decl.line,
+            decl.name.clone(),
+            decl.shape.clone(),
+            String::new(),
         ));
+        let mut seen: std::collections::HashSet<String> = Default::default();
+        let mut visited: std::collections::HashSet<String> = Default::default();
+        let mut emitted: Vec<(u32, String, String)> = Vec::new();
+        collect_inherited_fields(decl, decls, &mut seen, &mut visited, &mut emitted, 0);
+        for (line, fname, fty) in emitted {
+            if ignores.is_ignored(line) {
+                continue;
+            }
+            out.push(ContractNode::new(
+                NodeKind::JsonField,
+                lang,
+                file,
+                line,
+                format!("{}.{fname}", decl.name),
+                decl.name.clone(),
+                fty,
+            ));
+        }
     }
+}
+
+/// Own fields first, then fields promoted from named bases (depth- and
+/// cycle-guarded). Own declarations win on a name collision, matching TS.
+fn collect_inherited_fields(
+    decl: &TsTypeDecl,
+    decls: &[TsTypeDecl],
+    seen: &mut std::collections::HashSet<String>,
+    visited: &mut std::collections::HashSet<String>,
+    out: &mut Vec<(u32, String, String)>,
+    depth: usize,
+) {
+    if depth > 8 || !visited.insert(decl.name.clone()) {
+        return;
+    }
+    for (line, fname, fty) in &decl.fields {
+        if seen.insert(fname.clone()) {
+            out.push((*line, fname.clone(), fty.clone()));
+        }
+    }
+    for base in &decl.bases {
+        if let Some(target) = decls.iter().find(|d| &d.name == base) {
+            collect_inherited_fields(target, decls, seen, visited, out, depth + 1);
+        }
+    }
+    visited.remove(&decl.name);
 }
 
 /// Collect `property_signature` members from an object type, descending through

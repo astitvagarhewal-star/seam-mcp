@@ -8,6 +8,7 @@ use crate::extract::ContractExtractor;
 use crate::index::Lang;
 use crate::ir::{apply_rename_all, normalize_route_path, ContractNode, NodeKind};
 use crate::lazy_re::{group, group_start, LazyRe};
+use std::collections::HashSet;
 
 static RE_CLASS: LazyRe =
     LazyRe::new(r#"(?s)class\s+([A-Za-z_]\w*)\s*(?:\(([^)]*)\))?\s*:\s*\n((?:[ \t]+[^\n]*\n?)+)"#);
@@ -64,6 +65,90 @@ fn strip_py_string(s: &str) -> String {
 
 /// Whether the `class` at `class_start` is immediately preceded by a
 /// `@dataclass` / `@dataclasses.dataclass` decorator line.
+struct PyClass {
+    name: String,
+    bases: Vec<String>,
+    body: String,
+    body_start: usize,
+    line: u32,
+    rename_all: Option<String>,
+    is_root: bool,
+}
+
+/// Split a base-class list (`Base, Generic[T], pydantic.BaseModel`) into bare
+/// class names, dropping generic parameters and module qualifiers.
+fn base_names(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .filter_map(|part| {
+            let head = part.split('[').next().unwrap_or("").trim();
+            let name = head.rsplit('.').next().unwrap_or(head).trim();
+            (!name.is_empty()).then(|| name.to_string())
+        })
+        .collect()
+}
+
+/// Walk local base classes breadth-first, stopping on cycles.
+fn collect_base_chain(
+    class_name: &str,
+    classes: &[PyClass],
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    let Some(class) = classes.iter().find(|c| c.name == class_name) else {
+        return;
+    };
+    for base in &class.bases {
+        if !seen.insert(base.clone()) {
+            continue;
+        }
+        if classes.iter().any(|c| &c.name == base) {
+            out.push(base.clone());
+            collect_base_chain(base, classes, out, seen);
+        }
+    }
+}
+
+fn emit_py_fields(
+    file: &str,
+    owner: &str,
+    class: &PyClass,
+    text: &str,
+    ignores: &IgnoreLines,
+    emitted: &mut HashSet<String>,
+    out: &mut Vec<ContractNode>,
+) {
+    for f in RE_FIELD.captures_iter(&class.body) {
+        let field_line = line_of(text, class.body_start + group_start(&f, 0));
+        if ignores.is_ignored(field_line) {
+            continue;
+        }
+        let field_name = group(&f, 1);
+        let rest = group(&f, 2).trim();
+        let (annotation, _default) = split_field_default(rest);
+        let ty = annotation.trim().to_string();
+        let alias = RE_SERIALIZATION_ALIAS
+            .captures_iter(rest)
+            .last()
+            .map(|c| group(c, 1).to_string());
+        let wire = alias.unwrap_or_else(|| match &class.rename_all {
+            Some(style) => apply_rename_all(field_name, style),
+            None => field_name.to_string(),
+        });
+        if !emitted.insert(wire.clone()) {
+            continue;
+        }
+        out.push(ContractNode::new(
+            NodeKind::JsonField,
+            "python",
+            file,
+            field_line,
+            format!("{owner}.{wire}"),
+            owner.to_string(),
+            ty,
+        ));
+    }
+}
+
 fn has_dataclass_decorator(text: &str, class_start: usize) -> bool {
     for line in text[..class_start].lines().rev() {
         let trimmed = line.trim();
@@ -189,67 +274,83 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
 
     // Pydantic models / TypedDicts / dataclasses: class Order(...): ... field: Type lines
     let ignores = IgnoreLines::parse(text);
-    for cap in RE_CLASS.captures_iter(text) {
-        let bases = group(&cap, 2);
-        if !(bases.contains("BaseModel")
-            || bases.contains("TypedDict")
-            || bases.contains("SQLModel")
-            || has_dataclass_decorator(text, group_start(&cap, 0)))
-        {
+    let classes: Vec<PyClass> = RE_CLASS
+        .captures_iter(text)
+        .into_iter()
+        .map(|cap| {
+            let body = group(&cap, 3);
+            PyClass {
+                name: group(&cap, 1).to_string(),
+                bases: base_names(group(&cap, 2)),
+                body: body.to_string(),
+                body_start: group_start(&cap, 3),
+                line: line_of(text, group_start(&cap, 0)),
+                rename_all: RE_ALIAS_GENERATOR
+                    .captures(body)
+                    .map(|c| match group(&c, 1) {
+                        "to_camel" => "camelCase",
+                        "to_pascal" => "PascalCase",
+                        "to_snake" => "snake_case",
+                        "to_kebab" => "kebab-case",
+                        "to_lower" => "lowercase",
+                        "to_upper" => "UPPERCASE",
+                        _ => "",
+                    })
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                is_root: group(&cap, 2).contains("BaseModel")
+                    || group(&cap, 2).contains("TypedDict")
+                    || group(&cap, 2).contains("SQLModel")
+                    || has_dataclass_decorator(text, group_start(&cap, 0)),
+            }
+        })
+        .collect();
+
+    // A subclass of a local model is a model too, even when it does not repeat
+    // `BaseModel` in its own base list.
+    let model_names: HashSet<String> = {
+        let mut names: HashSet<String> = classes
+            .iter()
+            .filter(|c| c.is_root)
+            .map(|c| c.name.clone())
+            .collect();
+        loop {
+            let mut grew = false;
+            for c in &classes {
+                if !names.contains(&c.name) && c.bases.iter().any(|b| names.contains(b)) {
+                    names.insert(c.name.clone());
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        names
+    };
+
+    for c in &classes {
+        if !model_names.contains(&c.name) {
             continue;
         }
-        let cname = group(&cap, 1);
-        let body = group(&cap, 3);
-        let line = line_of(text, group_start(&cap, 0));
-        let rename_all = RE_ALIAS_GENERATOR
-            .captures(body)
-            .map(|c| match group(&c, 1) {
-                "to_camel" => "camelCase",
-                "to_pascal" => "PascalCase",
-                "to_snake" => "snake_case",
-                "to_kebab" => "kebab-case",
-                "to_lower" => "lowercase",
-                "to_upper" => "UPPERCASE",
-                _ => "",
-            })
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        let mut emitted: HashSet<String> = HashSet::new();
         out.push(ContractNode::new(
             NodeKind::JsonField,
             "python",
             file,
-            line,
-            cname.to_string(),
+            c.line,
+            c.name.clone(),
             "class".to_string(),
             String::new(),
         ));
-        for f in RE_FIELD.captures_iter(body) {
-            let field_line = line_of(text, group_start(&cap, 3) + group_start(&f, 0));
-            if ignores.is_ignored(field_line) {
-                continue;
+        let mut chain = Vec::new();
+        collect_base_chain(&c.name, &classes, &mut chain, &mut HashSet::new());
+        for base in chain {
+            if let Some(b) = classes.iter().find(|x| x.name == base) {
+                emit_py_fields(file, &c.name, b, text, &ignores, &mut emitted, out);
             }
-            let field_name = group(&f, 1);
-            let rest = group(&f, 2).trim();
-            let (annotation, _default) = split_field_default(rest);
-            let ty = annotation.trim().to_string();
-            let alias = RE_SERIALIZATION_ALIAS
-                .captures_iter(rest)
-                .last()
-                .map(|c| group(c, 1).to_string());
-            let wire = alias.unwrap_or_else(|| match &rename_all {
-                Some(style) => apply_rename_all(field_name, style),
-                None => field_name.to_string(),
-            });
-            out.push(ContractNode::new(
-                NodeKind::JsonField,
-                "python",
-                file,
-                field_line,
-                format!("{cname}.{wire}"),
-                cname.to_string(),
-                ty,
-            ));
         }
+        emit_py_fields(file, &c.name, c, text, &ignores, &mut emitted, out);
     }
 
     // env reads: os.environ["X"], os.environ.get("X"), os.getenv("X")
