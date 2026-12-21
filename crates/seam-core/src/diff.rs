@@ -39,6 +39,19 @@ fn primary_location(m: &Mismatch) -> (&str, u32) {
     }
 }
 
+/// Pick the first key of a name-keyed map that satisfies `pred`, in
+/// lexicographic order. `HashMap` iteration order is randomized per process, so
+/// scanning `keys()` directly would let the chosen interface (and therefore the
+/// emitted mismatches) change between runs of the same input.
+fn first_matching_key<V>(
+    map: &HashMap<String, V>,
+    mut pred: impl FnMut(&str) -> bool,
+) -> Option<&str> {
+    let mut keys: Vec<&str> = map.keys().map(String::as_str).filter(|k| pred(k)).collect();
+    keys.sort_unstable();
+    keys.first().copied()
+}
+
 /// Deterministic full ordering key for mismatches: severity (errors first),
 /// kind, primary file/line, message, then both node refs.
 fn compare_mismatches(a: &Mismatch, b: &Mismatch) -> std::cmp::Ordering {
@@ -373,9 +386,8 @@ fn check_fields(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
                 return false;
             };
             // Match table name to interface name (case-insensitive, pluralization handling)
-            // users -> User, posts -> Post, etc.
-            let table_singular = table.trim_end_matches('s');
-            if !sname.eq_ignore_ascii_case(table_singular) && !sname.eq_ignore_ascii_case(table) {
+            // users -> User, categories -> Category, addresses -> Address, etc.
+            if !table_name_matches_interface(table, sname) {
                 return false;
             }
             // Match column name to field name with case conversion
@@ -397,9 +409,7 @@ fn check_fields(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
                             let Some((table, _)) = pc.name.split_once('.') else {
                                 return false;
                             };
-                            let table_singular = table.trim_end_matches('s');
-                            sname.eq_ignore_ascii_case(table_singular)
-                                || sname.eq_ignore_ascii_case(table)
+                            table_name_matches_interface(table, sname)
                         })
                         .map(|pc| pc.node_ref())
                 });
@@ -540,16 +550,17 @@ fn check_shared_types(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
         let backend_match = producer_fields_by_struct.get(struct_name);
         // Find matching frontend interface (by name or heuristic)
         let frontend_match = consumer_fields_by_iface.get(struct_name).or_else(|| {
-            consumer_fields_by_iface
-                .keys()
-                .find(|k| {
-                    let k_lower = k.to_lowercase();
-                    let s_lower = struct_name.to_lowercase();
-                    k_lower == s_lower
-                        || k_lower.strip_suffix("response").unwrap_or(&k_lower) == s_lower
-                        || s_lower.strip_suffix("response").unwrap_or(&s_lower) == k_lower
-                })
-                .and_then(|k| consumer_fields_by_iface.get(k))
+            first_matching_key(&consumer_fields_by_iface, |k| {
+                let k_lower = k.to_lowercase();
+                let s_lower = struct_name.to_lowercase();
+                if k_lower.is_empty() || s_lower.is_empty() {
+                    return false;
+                }
+                k_lower == s_lower
+                    || k_lower.strip_suffix("response").unwrap_or(&k_lower) == s_lower
+                    || s_lower.strip_suffix("response").unwrap_or(&s_lower) == k_lower
+            })
+            .and_then(|k| consumer_fields_by_iface.get(k))
         });
 
         // Validate backend against shared type
@@ -795,33 +806,39 @@ fn check_response_shapes(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
         };
 
         // Find matching consumer interface by name heuristic
-        let matched_iface = consumer_fields_by_iface.keys().find(|iface| {
+        let matched_iface = first_matching_key(&consumer_fields_by_iface, |iface| {
             let iface_lower = iface.to_lowercase();
             let struct_lower = struct_name.to_lowercase();
             // Remove common suffixes for matching
-            let iface_base = iface_lower
-                .strip_suffix("response")
-                .or_else(|| iface_lower.strip_suffix("dto"))
-                .or_else(|| iface_lower.strip_suffix("input"))
-                .or_else(|| iface_lower.strip_suffix("output"))
-                .unwrap_or(&iface_lower);
-            let struct_base = struct_lower
-                .strip_suffix("response")
-                .or_else(|| struct_lower.strip_suffix("dto"))
-                .or_else(|| struct_lower.strip_suffix("input"))
-                .or_else(|| struct_lower.strip_suffix("output"))
-                .unwrap_or(&struct_lower);
+            let base = |s: &str| -> String {
+                s.strip_suffix("response")
+                    .or_else(|| s.strip_suffix("dto"))
+                    .or_else(|| s.strip_suffix("input"))
+                    .or_else(|| s.strip_suffix("output"))
+                    .unwrap_or(s)
+                    .to_string()
+            };
+            let iface_base = base(&iface_lower);
+            let struct_base = base(&struct_lower);
+            // A bare `Response`/`Dto`/`Input`/`Output` name leaves an empty
+            // base, and `""` is a substring of everything: only accept an
+            // exact name match in that case instead of matching any interface.
+            if iface_base.is_empty() || struct_base.is_empty() {
+                return iface_lower == struct_lower;
+            }
             iface_base == struct_base
                 || iface_lower == struct_lower
-                || iface_lower.contains(struct_base)
-                || struct_lower.contains(iface_base)
+                || iface_lower.contains(&struct_base)
+                || struct_lower.contains(&iface_base)
         });
 
         let Some(iface_name) = matched_iface else {
             continue; // no matching consumer interface
         };
 
-        let consumer_fields_for_iface = consumer_fields_by_iface.get(iface_name).unwrap();
+        let Some(consumer_fields_for_iface) = consumer_fields_by_iface.get(iface_name) else {
+            continue;
+        };
 
         // Compare producer struct fields to consumer interface fields
         for pf in producer_fields_for_struct {
@@ -896,6 +913,33 @@ fn check_response_shapes(nodes: &[ContractNode], out: &mut Vec<Mismatch>) {
 // Field types are compared as CanonicalType (see ir.rs); the per-language
 // mapping lives in `ir::CanonicalType::from_lang` so extraction and diff share
 // one canonicalization.
+
+/// True when an interface name names the given (plural) table: `users` →
+/// `User`, `categories` → `Category`, `addresses` → `Address`, `statuses` →
+/// `Status`, `boxes` → `Box`. Each candidate is compared in full
+/// (case-insensitively), so any number of accepted plural spellings only
+/// widens exact matches — it never makes unrelated names collide.
+fn table_name_matches_interface(table: &str, iface: &str) -> bool {
+    let lower = table.to_lowercase();
+    let len = lower.len();
+    let mut candidates: Vec<String> = vec![lower.clone()];
+    if len > 1 && lower.ends_with('s') {
+        candidates.push(lower[..len - 1].to_string());
+    }
+    if len > 3 && lower.ends_with("ies") {
+        candidates.push(format!("{}y", &lower[..len - 3]));
+    }
+    // `-es` plurals of stems ending in a sibilant (`address`+es, `box`+es,
+    // `branch`+es, `dish`+es, `quiz`+es, `status`+es).
+    if len > 4
+        && ["sses", "shes", "ches", "xes", "zes", "ses"]
+            .iter()
+            .any(|suffix| lower.ends_with(suffix))
+    {
+        candidates.push(lower[..len - 2].to_string());
+    }
+    candidates.iter().any(|c| iface.eq_ignore_ascii_case(c))
+}
 
 /// Convert snake_case to camelCase (e.g., "avatar_url" -> "avatarUrl")
 fn snake_to_camel(s: &str) -> String {
@@ -1199,4 +1243,175 @@ pub fn seam_map(nodes: &[ContractNode]) -> SeamMap {
         totals.insert(k.as_str().to_string(), count(k));
     }
     SeamMap { boundaries, totals }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(
+        kind: NodeKind,
+        lang: &str,
+        file: &str,
+        line: u32,
+        name: &str,
+        shape: &str,
+        detail: &str,
+    ) -> ContractNode {
+        ContractNode::new(
+            kind,
+            lang,
+            file,
+            line,
+            name.to_string(),
+            shape.to_string(),
+            detail.to_string(),
+        )
+    }
+
+    fn response_shape(route: &str, struct_name: &str) -> ContractNode {
+        node(
+            NodeKind::ResponseShape,
+            "rust",
+            "src/api.rs",
+            10,
+            &format!("{route}.{struct_name}"),
+            "struct",
+            "Json<Order>",
+        )
+    }
+
+    fn rust_field(struct_name: &str, field: &str, ty: &str) -> ContractNode {
+        node(
+            NodeKind::JsonField,
+            "rust",
+            "src/api.rs",
+            5,
+            &format!("{struct_name}.{field}"),
+            struct_name,
+            ty,
+        )
+    }
+
+    fn ts_field(iface: &str, field: &str, ty: &str) -> ContractNode {
+        node(
+            NodeKind::JsonField,
+            "ts",
+            "web/types.ts",
+            3,
+            &format!("{iface}.{field}"),
+            iface,
+            ty,
+        )
+    }
+
+    /// A response struct whose name is only a suffix (`Response`, `DTO`, ...)
+    /// leaves an empty base after suffix stripping. It must not match an
+    /// arbitrary consumer interface (`""` is a substring of everything).
+    #[test]
+    fn response_shape_with_empty_base_does_not_match_unrelated_interface() {
+        let nodes = vec![
+            response_shape("GET /api/orders", "Response"),
+            rust_field("Response", "id", "u64"),
+            ts_field("TotallyUnrelated", "somethingElse", "string"),
+        ];
+        let mismatches = verify(&nodes);
+        let shape_mismatches: Vec<_> = mismatches
+            .iter()
+            .filter(|m| {
+                m.message.contains("consumer interface") || m.message.contains("response struct")
+            })
+            .collect();
+        assert!(
+            shape_mismatches.is_empty(),
+            "empty interface base must not match unrelated interfaces: {shape_mismatches:?}"
+        );
+    }
+
+    /// When several consumer interfaces satisfy the heuristic, the winner must
+    /// be chosen deterministically (lexicographically first) instead of in
+    /// `HashMap` iteration order, which varies between processes.
+    #[test]
+    fn ambiguous_interface_match_is_deterministic() {
+        let nodes = vec![
+            response_shape("GET /api/orders", "Order"),
+            rust_field("Order", "extra", "string"),
+            ts_field("OrderList", "id", "number"),
+            ts_field("OrderPage", "id", "number"),
+        ];
+        let mismatches = verify(&nodes);
+        let shape_mismatches: Vec<_> = mismatches
+            .iter()
+            .filter(|m| {
+                m.message.contains("consumer interface") || m.message.contains("response struct")
+            })
+            .collect();
+        assert_eq!(
+            shape_mismatches.len(),
+            2,
+            "expected producer+consumer response-shape mismatches: {shape_mismatches:?}"
+        );
+        assert!(
+            shape_mismatches
+                .iter()
+                .all(|m| m.message.contains("OrderList")),
+            "deterministic pick should be the lexicographically first interface: {shape_mismatches:?}"
+        );
+        // Stable across repeated verification of the same input.
+        assert_eq!(format!("{mismatches:?}"), format!("{:?}", verify(&nodes)));
+    }
+
+    /// Plural table names that are not a plain `+s` (`categories`, `addresses`,
+    /// `boxes`) must still match their singular TS interface; otherwise every
+    /// field of such a model is reported as removed.
+    #[test]
+    fn prisma_plural_tables_match_singular_interfaces() {
+        for (table, iface) in [
+            ("categories", "Category"),
+            ("addresses", "Address"),
+            ("boxes", "Box"),
+            ("statuses", "Status"),
+            ("users", "User"),
+        ] {
+            let nodes = vec![
+                node(
+                    NodeKind::Column,
+                    "prisma",
+                    "prisma/schema.prisma",
+                    4,
+                    &format!("{table}.slug"),
+                    "present",
+                    "String",
+                ),
+                ts_field(iface, "slug", "string"),
+            ];
+            let mismatches = verify(&nodes);
+            assert!(
+                mismatches.is_empty(),
+                "prisma table `{table}` should match interface `{iface}`: {mismatches:?}"
+            );
+        }
+    }
+
+    /// Singularization must not invent matches for non-plural names that merely
+    /// end in `s` (`status`, `class`), and a genuinely missing column must still
+    /// be reported.
+    #[test]
+    fn prisma_missing_column_still_reported_for_sibilant_tables() {
+        let nodes = vec![
+            node(
+                NodeKind::Column,
+                "prisma",
+                "prisma/schema.prisma",
+                4,
+                "statuses.slug",
+                "present",
+                "String",
+            ),
+            ts_field("Status", "missing", "string"),
+        ];
+        let mismatches = verify(&nodes);
+        assert_eq!(mismatches.len(), 1, "expected one mismatch: {mismatches:?}");
+        assert_eq!(mismatches[0].kind, MismatchKind::FieldRemoved);
+    }
 }

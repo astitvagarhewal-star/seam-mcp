@@ -276,6 +276,17 @@ impl Store {
 
     /// Walk the whole repo and index every changed file. Returns number changed.
     pub fn index_repo(&mut self) -> Result<usize> {
+        Ok(self.index_repo_counted()?.0)
+    }
+
+    /// Full incremental index: index all files and purge stale entries.
+    /// This is the recommended entry point for hook execution.
+    /// Returns (files_changed, files_purged).
+    pub fn index_repo_and_purge(&mut self) -> Result<(usize, usize)> {
+        self.index_repo_counted()
+    }
+
+    fn index_repo_counted(&mut self) -> Result<(usize, usize)> {
         let files = crate::index::walk_files(&self.root);
         let mut changed = 0;
         // Collect current files for stale entry detection
@@ -306,17 +317,7 @@ impl Store {
             }
         }
         // Purge stale entries for deleted/renamed files
-        self.purge_stale_entries(&current_files)?;
-        Ok(changed)
-    }
-
-    /// Full incremental index: index all files and purge stale entries.
-    /// This is the recommended entry point for hook execution.
-    /// Returns (files_changed, files_purged).
-    pub fn index_repo_and_purge(&mut self) -> Result<(usize, usize)> {
-        let changed = self.index_repo()?;
-        let current = self.current_files()?;
-        let purged = self.purge_stale_entries(&current)?;
+        let purged = self.purge_stale_entries(&current_files)?;
         Ok((changed, purged))
     }
 
@@ -351,30 +352,19 @@ impl Store {
         let stale: Vec<String> = tracked.difference(current_files).cloned().collect();
 
         for path in stale {
-            // Defense in depth: verify the path stays within workspace root before removal.
-            // Canonicalize resolves .. and symlinks to prevent path traversal attacks.
-            let should_purge = match std::fs::canonicalize(self.root.join(&path)) {
-                Ok(abs_path) if abs_path.starts_with(&self.root) => true,
-                Ok(_) => {
-                    tracing::warn!(path = %path, "skipping purge: path resolves outside workspace root");
-                    false
-                }
-                Err(_) => {
-                    // File doesn't exist on disk (only in DB): check if path stays in root
-                    // Use simple join since we can't canonicalize a non-existent file
-                    let joined = self.root.join(&path);
-                    if !joined.starts_with(&self.root) {
-                        tracing::warn!(path = %path, "skipping purge: path would escape workspace root");
-                    }
-                    joined.starts_with(&self.root)
-                }
-            };
-
-            if should_purge {
-                tracing::debug!(file = %path, "purging stale index entry (deleted/renamed file)");
-                self.remove_file(&path)?;
-                purged += 1;
-            }
+            // Deleting the row only touches SQLite, never the filesystem, so a
+            // path that no longer resolves inside the workspace (a retargeted
+            // symlink or a `..` segment) must still be purged: skipping it
+            // would leak its contract nodes into every later diff.
+            let escapes_root = std::fs::canonicalize(self.root.join(&path))
+                .is_ok_and(|abs_path| !abs_path.starts_with(&self.root));
+            tracing::debug!(
+                file = %path,
+                escapes_root,
+                "purging stale index entry (deleted/renamed file)"
+            );
+            self.remove_file(&path)?;
+            purged += 1;
         }
 
         Ok(purged)
@@ -414,6 +404,89 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "seam-core-db-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// A file that was indexed and is later replaced by a symlink pointing
+    /// outside the workspace is dropped from the walk (symlinks are not
+    /// followed), so it can only be cleaned up by the stale-entry purge. The
+    /// purge must delete the DB rows even though the path now resolves outside
+    /// the root: `remove_file` only touches SQLite, never the filesystem, so
+    /// skipping it would leak stale contract nodes forever.
+    #[cfg(unix)]
+    #[test]
+    fn stale_rows_that_now_resolve_outside_root_are_purged() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_root("purge-symlink");
+        let outside = temp_root("purge-symlink-outside");
+        std::fs::write(outside.join("secret.ts"), "fetch('/api/outside');\n").unwrap();
+        std::fs::write(root.join("api.ts"), "fetch('/api/v1');\n").unwrap();
+
+        let mut store = Store::open(&root).unwrap();
+        store.index_repo().unwrap();
+        assert!(store
+            .all_nodes()
+            .unwrap()
+            .iter()
+            .any(|n| n.name == "GET /api/v1"));
+
+        // Replace the indexed file with a symlink escaping the workspace.
+        std::fs::remove_file(root.join("api.ts")).unwrap();
+        symlink(outside.join("secret.ts"), root.join("api.ts")).unwrap();
+
+        store.index_repo().unwrap();
+        assert!(
+            store.all_nodes().unwrap().is_empty(),
+            "stale nodes for a path resolving outside the root must be purged"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// `index_repo_and_purge` promises `(files_changed, files_purged)`; the
+    /// purge count must reflect rows actually removed by the call.
+    #[test]
+    fn index_repo_and_purge_reports_purged_count() {
+        let root = temp_root("purge-count");
+        std::fs::write(root.join("api.ts"), "fetch('/api/v1');\n").unwrap();
+
+        let mut store = Store::open(&root).unwrap();
+        assert_eq!(store.index_repo_and_purge().unwrap(), (1, 0));
+
+        std::fs::remove_file(root.join("api.ts")).unwrap();
+        assert_eq!(
+            store.index_repo_and_purge().unwrap(),
+            (0, 1),
+            "a deleted file must be reported as purged"
+        );
+        assert!(store.all_nodes().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Empty index + empty repo must be a clean no-op (no panic, no purge).
+    #[test]
+    fn empty_repo_and_empty_db_purge_cleanly() {
+        let root = temp_root("purge-empty");
+        let mut store = Store::open(&root).unwrap();
+        assert_eq!(store.index_repo_and_purge().unwrap(), (0, 0));
+        assert!(store.all_nodes().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn stale_cache_version_purges_index_on_open() {
