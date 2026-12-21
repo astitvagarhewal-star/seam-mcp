@@ -37,3 +37,7 @@ CI (`.github/workflows/ci.yml`) runs fmt, clippy, tests on ubuntu+macos, the rel
 - **Hook filters**: warnings (ORPHAN_ENV_VAR etc.) belong to `verify_seams`/`find_dead_contracts`, never the edit hook.
 - Extractor work is blocking: in `serve`, route it through `run_blocking` (semaphore-bounded `spawn_blocking`); the hook subcommand stays synchronous by design.
 - `TESTING_REPORT.md` records hands-on detection results; re-run `verify` against `examples/broken-fullstack` after changing extractors/diff logic to confirm the seeded bugs still fire.
+
+## Obsidian Progress Logging
+- After completing any meaningful task, milestone, bug fix, or session in this repo, append a concise timestamped entry to `/home/Astitva/Documents/Obsidian Vault/Seam-MCP/worklog.md`.
+- Entry format: `## YYYY-MM-DD HH:MM - [Claude Code] <Short Summary>` followed by bullet points of files changed, decisions made, and next steps.
