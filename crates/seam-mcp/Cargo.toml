@@ -6,6 +6,9 @@ edition.workspace = true
 version = "0.2.0"
 license.workspace = true
 authors.workspace = true
+repository = "https://github.com/astitvagarhewal-star/seam-mcp"
+keywords = ["mcp", "claude-code", "contracts", "tree-sitter", "full-stack"]
+categories = ["development-tools", "command-line-utilities"]
 
 [[bin]]
 name = "seam-mcp"

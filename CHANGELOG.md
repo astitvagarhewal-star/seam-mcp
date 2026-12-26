@@ -6,10 +6,16 @@ All notable changes to seam-mcp are documented here. Format follows
 
 ## [Unreleased]
 
-## [0.2.0] — 2026-12-16
+## [0.2.0] — 2026-12-26
 
 ### Changed
 
+- **Repo hygiene:** hardened `.gitignore` (build output, `dist/`, `.seam/`, `node_modules/`, `brag-output*/`, large `*.mp4` renders with explicit `!docs/demo.gif` allow-list, OS/editor junk, scratch logs) and removed the tracked `brag-output/` scratch directory.
+- **Release packaging:** `scripts/package-release.sh` now emits release-matching `seam-mcp-<os>-<arch>.tar.gz.sha256` sidecars for `linux-x64`, `macos-arm64`, `macos-x64`, and `windows-x64`; `.github/workflows/release.yml` adds the `x86_64-apple-darwin` macOS target and uploads checksums with each archive.
+- **Prebuilt installer:** added POSIX `scripts/install.sh` (OS/arch detection, optional `SEAM_VERSION`/`INSTALL_DIR`, SHA-256 verification when published, installs to `~/.local/bin` without root).
+- **README conversion overhaul:** centered hero with badges and demo-GIF slot, exact verified polyglot-commerce output, copy-paste Quick Start (prebuilt, Cargo, Claude Code plugin, other agents), Star History chart, and `mcp-name` preserved for MCP Registry ownership.
+- **Publishing metadata:** added repository, keywords, categories, and readme metadata to both crates' `Cargo.toml`.
+- **Claude Code plugin docs:** README Option B now uses the manifest marketplace name `seam-mcp-marketplace` (`seam-mcp@seam-mcp-marketplace`).
 - **Release packaging:** scripts/package-release.sh and scripts/run-seam.sh now respect `CARGO_TARGET_DIR` environment variable for reproducible builds.
 - **Publishing metadata:** Bumped all version fields to `0.2.0` in Cargo.toml, server.json, and .claude-plugin manifests.
 - **README install blocks:** Added prominent, copy-pasteable installation sections for Claude Code plugin, MCP server stdio, and Cargo/prebuilt binary.
@@ -53,6 +59,7 @@ All notable changes to seam-mcp are documented here. Format follows
 
 ### Added
 
+- **Shared-types regression test:** `crates/seam-core/tests/shared_types.rs` asserts `examples/monorepo-shared-types/` produces zero false-positive drift mismatches.
 - **Cross-language nullability detection:** `Nullability` and `NullabilitySeverity` types with
   `from_type_annotation()` methods to parse language-specific nullability syntax and compute severity
   tiers for type mismatches.

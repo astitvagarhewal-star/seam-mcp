@@ -31,7 +31,7 @@ CI (`.github/workflows/ci.yml`) runs fmt, clippy, tests on ubuntu+macos, the rel
 
 ## Conventions that bite
 
-- **Version skew is real**: `seam-mcp` crate is `0.1.1`, `seam-mcp-core` is `0.1.0` (workspace version). Don't "fix" one to match the other without a version-bump commit.
+- **Version skew is real**: at 0.2.0 both `seam-mcp` and `seam-mcp-core` are `0.2.0`; keep them in lockstep and bump together for future releases.
 - **Hook/MCP path sandboxing**: any path with `..` or resolving outside the workspace root is rejected (`SeamError::PathEscape`); never echo rejected paths back over MCP.
 - **Env-var privacy**: `.env` files are parsed for **key names only** — values must never be persisted to SQLite or returned in tool/hook output (hardening tests enforce this).
 - **Hook filters**: warnings (ORPHAN_ENV_VAR etc.) belong to `verify_seams`/`find_dead_contracts`, never the edit hook.

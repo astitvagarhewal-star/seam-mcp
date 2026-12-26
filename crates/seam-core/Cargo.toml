@@ -5,6 +5,10 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 authors.workspace = true
+repository = "https://github.com/astitvagarhewal-star/seam-mcp"
+readme = "README.md"
+keywords = ["mcp", "contracts", "tree-sitter", "static-analysis", "full-stack"]
+categories = ["development-tools", "command-line-utilities"]
 
 [dependencies]
 serde.workspace = true
