@@ -4,6 +4,12 @@ on:
   push:
     tags: ["v*"]
 
+# The release job creates a GitHub Release and uploads assets. Repo-level
+# Actions defaults are read-only, so request contents:write explicitly here
+# (least privilege: no other scopes needed).
+permissions:
+  contents: write
+
 jobs:
   build:
     name: build (${{ matrix.target }})
