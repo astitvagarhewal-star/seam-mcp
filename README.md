@@ -1,99 +1,145 @@
-# Seam MCP
+<div align="center">
 
-[![astitvagarhewal-star/seam-mcp MCP server](https://glama.ai/mcp/servers/astitvagarhewal-star/seam-mcp/badges/score.svg)](https://glama.ai/mcp/servers/astitvagarhewal-star/seam-mcp)
+# seam-mcp
 
-A single-binary Rust MCP server, CLI, and agent skill suite that detects cross-boundary wire-contract drift across full-stack repositories in real time. Compatible with coding agents including Antigravity, Claude Code, Codex, Cursor, GitHub Copilot, and OpenCode.
+**Stop AI coding agents from silently breaking API, frontend, SQL, and `.env` contracts — in `7.8ms`.**  
+Single-binary Rust · local SQLite · zero cloud or API keys.
 
-> **Try it on Glama** — Browse [`seam-mcp` on Glama](https://glama.ai/mcp/servers/astitvagarhewal-star/seam-mcp) to review its tools and quality score, or test it online with the [MCP Inspector](https://glama.ai/mcp/inspector) before installing it locally.
+[![Release](https://img.shields.io/github/v/release/astitvagarhewal-star/seam-mcp?style=for-the-badge&logo=github)](https://github.com/astitvagarhewal-star/seam-mcp/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/astitvagarhewal-star/seam-mcp/ci.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white)](https://github.com/astitvagarhewal-star/seam-mcp/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green?style=for-the-badge&logo=opensourceinitiative&logoColor=white)](LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![MCP Registry](https://img.shields.io/badge/MCP_Registry-io.github.astitvagarhewal--star%2Fseam--mcp-2ea043?style=for-the-badge)](https://registry.modelcontextprotocol.io/)
+[![GitHub Stars](https://img.shields.io/github/stars/astitvagarhewal-star/seam-mcp?style=for-the-badge&logo=github)](https://github.com/astitvagarhewal-star/seam-mcp/stargazers)
+<!-- Enable after the first crates.io publish:
+[![crates.io](https://img.shields.io/crates/v/seam-mcp?style=for-the-badge&logo=rust)](https://crates.io/crates/seam-mcp)
+-->
 
-## Install
+<!-- Demo GIF pending manual recording (docs/demo.gif, < 5 MB, ~760px wide):
+<img src="docs/demo.gif" alt="seam-mcp catching contract drift across models.rs, api.ts, and 002_drop_name.sql" width="760" />
+-->
+*Demo GIF (`docs/demo.gif`) is pending manual recording from `brag/capture-demo.sh`.*
 
-### Claude Code Plugin
+</div>
+
+## The 3-second problem
+
+An agent renames a JSON field, drops a SQL column in a migration, or reads an env var nobody defined. TypeScript still compiles. Rust still compiles. CI stays green — until production.
+
+```text
+backend/src/models.rs         pub total_amount: f64,        → JSON wire key `total_amount`
+frontend/src/api.ts           totalAmount: number;          → expects `totalAmount`  ✗ FIELD_REMOVED
+migrations/002_drop_name.sql  ALTER TABLE users DROP COLUMN name;
+backend/src/db.rs             "SELECT id, name FROM users …" → selects dropped `name`  ✗ SCHEMA_COLUMN_DRIFT
+```
+
+Grounded in [`examples/broken-fullstack/`](examples/broken-fullstack/) — run `seam-mcp verify --root examples/broken-fullstack` to catch all 4 seeded errors plus 4 orphan-env warnings.
+
+**The fix is one command (exact output from the built binary on [`examples/polyglot-commerce/`](examples/polyglot-commerce/)):**
+
+```bash
+$ seam-mcp verify --root examples/polyglot-commerce
+seam-mcp: 4 mismatch(es)
+[FIELD_REMOVED] error `Order.total` field `total` has no matching field in backend struct `Order` or Prisma schema
+  producer: go-gateway/types.go:11 (Order)
+  consumer: frontend/src/schemas.ts:17 (Order.total)
+  expected: field `Order.total` present on both sides
+  actual: missing in matching field on the other side
+  fix: Add the field to matching field on the other side, or remove the stale reference; if only the naming differs, add a serde `#[serde(rename = ...)]` / Prisma `@map(...)` mapping (confidence: high)
+[MISSING_ENV_KEY] error code reads env var `STRIPE_API_KEY` but it is not defined in .env/.env.example/docker-compose
+  consumer: rust-service/src/models.rs:31 (STRIPE_API_KEY)
+  expected: `STRIPE_API_KEY` defined in .env/.env.example/docker-compose
+  actual: `STRIPE_API_KEY` is read in code but never defined
+  fix: Define `STRIPE_API_KEY=` in `.env.example` / compose config (never commit real secrets), or remove the read at rust-service/src/models.rs:31 (confidence: high)
+[TYPE_MISMATCH] warning `Order.coupon_code` nullability drift: backend `*string` vs frontend `string`
+  producer: go-gateway/types.go:17 (Order.coupon_code)
+  consumer: frontend/src/schemas.ts:20 (Order.coupon_code)
+  expected: *string
+  actual: string
+  fix: Align optionality: either accept `null`/optional on the consumer side or make the backend field non-nullable (confidence: medium)
+[TYPE_MISMATCH] warning `Order.total_cents` type drift: backend `int64` vs frontend `string`
+  producer: go-gateway/types.go:19 (Order.total_cents)
+  consumer: frontend/src/schemas.ts:23 (Order.total_cents)
+  expected: int64
+  actual: string
+  fix: Align the wire type for `Order.total_cents` on both sides (e.g. serialize as a string, or convert at the boundary) (confidence: medium)
+```
+
+> `verify` exits `0` even when mismatches are printed (mismatches are reported, not fatal) — use the printed count or `--json` output for CI gating. Warm verify is ~7.8ms locally; the first cold index takes ~140ms on these fixtures.
+
+## Quick Start
+
+### 1. Prebuilt binary (recommended)
+
+Available once the `v0.2.0` GitHub Release is published; downloads the matching archive and verifies its published SHA-256:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/astitvagarhewal-star/seam-mcp/main/scripts/install.sh | sh
+```
+
+Pin a version or change the install directory (`~/.local/bin` by default, no root required):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/astitvagarhewal-star/seam-mcp/main/scripts/install.sh | SEAM_VERSION=0.2.0 sh
+curl -fsSL https://raw.githubusercontent.com/astitvagarhewal-star/seam-mcp/main/scripts/install.sh | INSTALL_DIR="$HOME/.local/bin" sh
+```
+
+If `~/.local/bin` is not on your `PATH`, add it (`export PATH="$HOME/.local/bin:$PATH"`) and verify with `seam-mcp --version`.
+
+### 2. Cargo
+
+Works on any Rust-supported platform (universal fallback):
+
+```bash
+cargo install --git https://github.com/astitvagarhewal-star/seam-mcp seam-mcp
+# Once published to crates.io:
+# cargo install seam-mcp
+```
+
+### 3. Claude Code plugin (Option B — includes post-edit guard hook)
+
+Installs the MCP server, the `seam-guard` skill, and the automatic `PostToolUse` file-mutation hook in one step. The marketplace name in `.claude-plugin/marketplace.json` is `seam-mcp-marketplace`:
 
 ```bash
 claude plugin marketplace add astitvagarhewal-star/seam-mcp
-claude plugin install seam-mcp
+claude plugin install seam-mcp@seam-mcp-marketplace
 ```
 
-Verify with `claude mcp list` or `/mcp`.
+Or from inside a Claude Code session:
 
-### MCP Server / `.mcp.json`
+```text
+/plugin marketplace add astitvagarhewal-star/seam-mcp
+/plugin install seam-mcp@seam-mcp-marketplace
+```
+
+Verify with `claude mcp list` or `/mcp`. Ensure `~/.cargo/bin` or `~/.local/bin` (whichever holds `seam-mcp`) is on `PATH` before starting Claude Code.
+
+### 4. OpenCode / Codex / Cursor / Antigravity / VS Code Copilot
+
+Register the stdio server (every client must pass the `serve` subcommand):
+
+<details>
+<summary><strong>OpenCode</strong> — <code>opencode.json</code></summary>
+
+Add to `~/.config/opencode/opencode.json` (global) or project `opencode.json`:
 
 ```json
 {
-  "mcpServers": {
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
     "seam-mcp": {
-      "command": "seam-mcp",
-      "args": ["serve"]
+      "type": "local",
+      "command": ["seam-mcp", "serve"],
+      "enabled": true
     }
   }
 }
 ```
-
-Add to `.mcp.json` (project) or Claude Code's global settings.
-
-### Cargo / Prebuilt Binary
-
-```bash
-# Install from source
-cargo install --git https://github.com/astitvagarhewal-star/seam-mcp seam-mcp
-
-# Or download a prebuilt binary
-curl -L https://github.com/astitvagarhewal-star/seam-mcp/releases/latest/download/seam-mcp-$(uname -s)-$(uname -m).tar.gz \
-  | tar -xz seam-mcp -C ~/.local/bin
-
-# Verify
-seam-mcp --version
-```
-
-## Prerequisites
-
-`seam-mcp` runs locally over `stdio` with zero cloud dependencies or external API keys.
-
-- **Rust Toolchain (`1.85+`) & C Compiler (`cc` / `clang` / `gcc`):** Required only when compiling from source (`cargo install`) for bundled SQLite and Tree-sitter grammars.
-- **Security & resource limits:**
-  - `.env` / `.env.example` files are parsed for **variable names only** — secret values are never stored in SQLite or returned to the model.
-  - Repo paths from MCP, CLI filters, and hook payloads are sandboxed to the workspace root: `..` segments are rejected, symlink escapes are skipped rather than read, and the SQLite index lives in `.seam/` with owner-only permissions (dir `0700`, db `0600`).
-  - Files larger than 1 MB are skipped before parsing; hook stdin is capped at 1 MiB; tool output is sanitized for control characters and bounded in length.
-  - All scanning is local, offline, and lightweight: Tree-sitter for Rust/TS/JS/Python/Go, a comment/string-aware tokenizer + statement walker for SQL, and small dependency-free parsers for Prisma, env/compose, GraphQL, OpenAPI (JSON + YAML), Protobuf, JSON Schema, and Avro.
-
-## Client Configuration
-
-Add the `seam-mcp` server to your agent below (or use [Quick Start #1](#1-ask-your-agent-to-install-easiest) to have your agent configure it automatically). Every stdio client must pass the `serve` subcommand.
-
-<details>
-<summary><strong>Antigravity</strong> — <code>~/.gemini/config/mcp_config.json</code></summary>
-
-Add to `~/.gemini/config/mcp_config.json` (global), then verify under **Customizations → Installed → MCP Servers** (or `/mcp` in the CLI):
-
-```json
-{
-  "mcpServers": {
-    "seam-mcp": {
-      "command": "seam-mcp",
-      "args": ["serve"]
-    }
-  }
-}
-```
-
-</details>
-
-<details>
-<summary><strong>Claude Code</strong> — <code>claude mcp add</code></summary>
-
-```bash
-claude mcp add --transport stdio seam-mcp --scope user -- seam-mcp serve
-```
-
-Verify with `claude mcp list` or `/mcp` inside a session.
 
 </details>
 
 <details>
 <summary><strong>Codex</strong> — <code>~/.codex/config.toml</code></summary>
-
-Add to `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.seam-mcp]
@@ -122,18 +168,16 @@ Add to `~/.cursor/mcp.json` (global) or `.cursor/mcp.json` (project):
 </details>
 
 <details>
-<summary><strong>OpenCode</strong> — <code>opencode.json</code></summary>
+<summary><strong>Antigravity</strong> — <code>~/.gemini/config/mcp_config.json</code></summary>
 
-Add to `~/.config/opencode/opencode.json` (global) or project `opencode.json`:
+Add to `~/.gemini/config/mcp_config.json`, then verify under **Customizations → Installed → MCP Servers** (or `/mcp` in the CLI):
 
 ```json
 {
-  "$schema": "https://opencode.ai/config.json",
-  "mcp": {
+  "mcpServers": {
     "seam-mcp": {
-      "type": "local",
-      "command": ["seam-mcp", "serve"],
-      "enabled": true
+      "command": "seam-mcp",
+      "args": ["serve"]
     }
   }
 }
@@ -142,7 +186,9 @@ Add to `~/.config/opencode/opencode.json` (global) or project `opencode.json`:
 </details>
 
 <details>
-<summary><strong>VS Code / GitHub Copilot</strong> — <code>.vscode/mcp.json</code> (or user <code>mcp.json</code>)</summary>
+<summary><strong>VS Code / GitHub Copilot</strong> — <code>.vscode/mcp.json</code></summary>
+
+Add to `.vscode/mcp.json` (or user `mcp.json`):
 
 ```json
 {
@@ -158,80 +204,10 @@ Add to `~/.config/opencode/opencode.json` (global) or project `opencode.json`:
 
 </details>
 
-## Quick Start
-
-### 1. Ask Your Agent to Install (Easiest)
-
-Paste this prompt into your coding agent (Antigravity, Claude Code, Codex, Cursor, GitHub Copilot, OpenCode, etc.):
-
-```text
-Install seam-mcp from https://github.com/astitvagarhewal-star/seam-mcp for this coding agent (globally). Read the repository's README.md and use the recommended installation method for my platform, register the seam-mcp stdio server in my MCP config, and run seam_map on this workspace to verify the setup.
-```
-
-> [!TIP]
-> Swap `(globally)` for `(in this workspace only)` if you want project-scoped registration, or ask your agent to install the `seam-guard` skill into your workspace skills directory.
-
-### 2. Install via CLI
-
-This repository packages the `seam-mcp` binary (`crates/seam-mcp`), the static analysis engine (`crates/seam-core`), and the `seam-guard` agent skill (`skills/seam-guard`). Choose whichever installation method fits your workflow:
-
-#### Option A — Build and install the binary (`cargo install`, universal)
-
-Works across Antigravity, Claude Code, Codex, Cursor, GitHub Copilot, OpenCode, and any MCP-compatible client:
-
-```bash
-# Install the seam-mcp binary into ~/.cargo/bin
-cargo install --git https://github.com/astitvagarhewal-star/seam-mcp seam-mcp
-
-# Verify the binary is on your PATH
-seam-mcp --help
-```
-
-#### Option B — Install as a Claude Code plugin (includes post-edit guard hook)
-
-Installs the MCP server, the `seam-guard` skill, and the automatic file-mutation hook (`hooks/hooks.json`) in one step:
-
-```bash
-/plugin marketplace add astitvagarhewal-star/seam-mcp
-/plugin install seam-mcp
-```
-
-> [!IMPORTANT]
-> Ensure `~/.cargo/bin` is in your shell `PATH` before starting your editor or CLI agent so `command: "seam-mcp"` resolves without requiring an absolute binary path.
-
-| Platform | MCP Config Location | `seam-guard` Skill Path | Live Post-Edit Hook |
-| :--- | :--- | :--- | :--- |
-| **Antigravity / Gemini CLI** | `~/.gemini/config/mcp_config.json` | `~/.gemini/skills/seam-guard/` | Run `verify_seams` via skill |
-| **Claude Code** | `claude mcp add` / `.mcp.json` | `.claude-plugin/` (auto-loaded) | Native (`hooks/hooks.json`) |
-| **Codex** | `~/.codex/config.toml` | `.agents/skills/seam-guard/` | Run `verify_seams` via skill |
-| **Cursor** | `~/.cursor/mcp.json` | `.cursor/rules/` or `.agents/skills/` | Run `verify_seams` via skill |
-| **GitHub Copilot / VS Code** | `.vscode/mcp.json` | `.github/skills/seam-guard/` | Run `verify_seams` via skill |
-| **OpenCode** | `opencode.json` | `.opencode/skills/seam-guard/` | Run `verify_seams` via skill |
-
-### 3. Platform-Specific & Manual Setup
-
-Expand your platform below for native plugin/skill commands or workspace-local installation:
-
 <details>
-<summary><strong>Claude Code</strong> — local clone & plugin verification</summary>
+<summary><strong>Portable <code>seam-guard</code> skill copy</strong></summary>
 
-If you cloned the repository locally and want to test changes before publishing:
-
-```bash
-git clone https://github.com/astitvagarhewal-star/seam-mcp.git
-cargo build --release --workspace
-claude --plugin-dir ./seam-mcp
-```
-
-> [!NOTE]
-> The bundled `PostToolUse` hook in `hooks/hooks.json` incrementally re-indexes modified source files in SQLite and notifies the agent immediately if an edit breaks an existing wire contract. Warnings are printed only for errors touching the edited file; clean edits produce empty stdout.
-
-</details>
-
-<details>
-<summary><strong>OpenCode / Codex / Cursor</strong> — portable <code>seam-guard</code> skill copy</summary>
-
-Copy `skills/seam-guard` into your agent's local skills folder so your agent automatically runs contract verification after backend, schema, or frontend edits:
+Copy `skills/seam-guard` into your agent's local skills folder so it runs contract verification after backend, schema, or frontend edits:
 
 ```bash
 # OpenCode
@@ -241,10 +217,9 @@ mkdir -p .opencode/skills && cp -R skills/seam-guard .opencode/skills/seam-guard
 mkdir -p .agents/skills && cp -R skills/seam-guard .agents/skills/seam-guard
 ```
 
-> [!TIP]
-> Ensure `seam-mcp` is registered in your agent's MCP config (see [Client Configuration](#client-configuration)) so the `seam-guard` skill can invoke `verify_seams` and `trace_seam`.
-
 </details>
+
+> **Source builds only:** Rust 1.85+ and a C compiler (`cc` / `clang` / `gcc`) are required for `cargo install` because SQLite and Tree-sitter grammars are bundled; prebuilt binaries need neither.
 
 ## Available Tools & CLI
 
@@ -272,6 +247,8 @@ All `paths` / `file` / `scope` filters must stay inside the workspace root; trav
 `scripts/run-seam.sh` is a convenience launcher used by the demo: it resolves `seam-mcp` from `PATH`, then `target/release`, then `target/debug`, and never auto-builds.
 
 ### Supported Extractors (`seam-core`)
+
+11 extractor modules in `crates/seam-core/src/extract/` cover 14+ languages/formats:
 
 | Boundary Layer | Languages & Frameworks | Extracted Contract Primitives |
 | :--- | :--- | :--- |
@@ -459,11 +436,20 @@ Semantics:
 - Directives are recognized only inside real comments, never inside string literals (e.g. `label: "foo // seam-ignore"` still emits the field); `#[...]`/`#![...]` Rust attributes are not comments, and quoted SQL identifiers/strings are skipped by the comment scanner.
 - Supported extractors: TypeScript/JavaScript (interfaces, Express/Next routes, Zod/Valibot runtime schemas, Drizzle columns/enums, Kysely tables/columns), Rust (Serde/Validator structs and fields, SeaORM entities/fields, Diesel `table!` tables/columns), Python (Pydantic/`TypedDict`/`@dataclass`, SQLAlchemy, Django, Tortoise models), Go structs/ORM models, SQL DDL/migrations (`CREATE TABLE`/`ALTER`/`CREATE TYPE`/`DROP TABLE`), GraphQL SDL (types, fields, enums, scalars/unions), OpenAPI JSON/YAML (schemas and properties), Protobuf (messages, fields, enums, enum values, oneofs), and JSON Schema / Avro (definitions, records, fields). `.env`/compose files and Prisma schemas do not currently honor `seam-ignore`.
 
+## Safety & Local-Only Guarantees
+
+`seam-mcp` runs locally over `stdio` with zero cloud dependencies or external API keys.
+
+- **`.env` secrecy:** `.env` / `.env.example` files are parsed for **variable names only** — secret values are never stored in SQLite or returned to tool/hook output (enforced by tests that scan raw DB bytes).
+- **Path sandbox:** repo paths from MCP, CLI filters, and hook payloads are sandboxed to the workspace root: `..` segments are rejected, symlink escapes are skipped rather than read, and the SQLite index lives in `.seam/` with owner-only permissions (dir `0700`, db `0600`).
+- **Resource bounds:** files larger than 1 MB are skipped before parsing; hook stdin is capped at 1 MiB; tool output is sanitized for control characters and bounded in length.
+- **Offline analysis:** Tree-sitter for Rust/TS/JS/Python/Go, a comment/string-aware tokenizer + statement walker for SQL, and small dependency-free parsers for Prisma, env/compose, GraphQL, OpenAPI (JSON + YAML), Protobuf, JSON Schema, and Avro.
+
 ## Verification & Demo Fixture
 
 The repository includes an intentionally broken polyglot workspace in `examples/broken-fullstack/` (a Rust/Axum backend, TypeScript API client, and SQL migrations, including `002_drop_name.sql` which drops a column still selected by the backend). It seeds 4 errors (`FIELD_REMOVED`, `MISSING_ENDPOINT`, `MISSING_ENV_KEY`, `SCHEMA_COLUMN_DRIFT`) plus 4 `ORPHAN_ENV_VAR` warnings.
 
-A second, extraction-focused fixture in `examples/multi-format-contracts/` pairs a Protobuf `Order` schema with Zod and Valibot equivalents; the extractor test suite indexes both layers and asserts the normalized field contracts.
+A second, extraction-focused fixture in `examples/multi-format-contracts/` pairs a Protobuf `Order` schema with Zod and Valibot equivalents; the extractor test suite indexes both layers and asserts the normalized field contracts. `examples/monorepo-shared-types/` covers a shared-types monorepo package with a regression test asserting zero false positives.
 
 ### Polyglot Commerce Walkthrough (`examples/polyglot-commerce/`)
 
@@ -483,28 +469,13 @@ A third fixture models one `Order`/`OrderItem` contract across six services and 
 It deliberately seeds four drifts (marked in file comments as `Deliberate drift #1`–`#4`):
 
 1. **Renamed field (`FIELD_REMOVED`, error):** the contract/backends renamed `Order.total` to `total_amount`, but the frontend Zod schema still binds `Order.total`. SQL replay also shows `orders.total_amount` created by `001` and `currency` added by `002`.
-2. **Nullability mismatch (IR-detail level):** `coupon_code` is nullable on the wire and in the schema (`optional string` in proto, `Option<String>` in Rust, `Optional[str]` in Python, `*string` in Go, nullable `TEXT` in SQL), while the frontend requires `coupon_code: z.string()`. `CanonicalType` compares base types only and has no nullable variant, so `verify` does not emit a mismatch kind for this yet; the end-to-end test asserts the preserved raw details on every side and that the frontend detail is non-nullable.
+2. **Nullability mismatch (`TYPE_MISMATCH`, warning):** `coupon_code` is nullable on the wire and in the schema (`optional string` in proto, `Option<String>` in Rust, `Optional[str]` in Python, `*string` in Go, nullable `TEXT` in SQL), while the frontend requires `coupon_code: z.string()`. It is reported as a nullability-drift warning under `TYPE_MISMATCH`.
 3. **Missing env var (`MISSING_ENV_KEY`, error):** `rust-service/src/models.rs` reads `STRIPE_API_KEY`, which is absent from `.env.example`.
 4. **Type mismatch (`TYPE_MISMATCH`, warning):** `Order.total_cents` is `int64` cents across Protobuf, SQL (`BIGINT`), Rust, Python, and Go, but the frontend schema declares `z.string()`.
 
-Expected `verify` output against the fixture (exit code 0; mismatches are reported, not fatal):
+The exact verified output is shown in [The 3-second problem](#the-3-second-problem). The fixture is exercised end to end by `polyglot_commerce_example_end_to_end_drift_verification` in `crates/seam-core/tests/extractors.rs`, which extracts every file, verifies normalized types and cross-format alignment (including the enum, migration replay, and ignored composite `UNIQUE` constraint), and checks the nullability drift across all four language representations.
 
-```text
-$ seam-mcp verify --root examples/polyglot-commerce
-seam-mcp: 3 mismatch(es)
-[FIELD_REMOVED] error `Order.total` field `total` has no matching field in backend struct `Order` or Prisma schema
-  producer: go-gateway/types.go:11 (Order)
-  consumer: frontend/src/schemas.ts:17 (Order.total)
-[MISSING_ENV_KEY] error code reads env var `STRIPE_API_KEY` but it is not defined in .env/.env.example/docker-compose
-  consumer: rust-service/src/models.rs:31 (STRIPE_API_KEY)
-[TYPE_MISMATCH] warning `Order.total_cents` type drift: backend `int64` vs frontend `string`
-  producer: go-gateway/types.go:19 (Order.total_cents)
-  consumer: frontend/src/schemas.ts:23 (Order.total_cents)
-```
-
-The fixture is exercised end to end by `polyglot_commerce_example_end_to_end_drift_verification` in `crates/seam-core/tests/extractors.rs`, which extracts every file, verifies normalized types and cross-format alignment (including the enum, migration replay, and ignored composite `UNIQUE` constraint), confirms exactly those three machine-verifiable mismatches with no unexpected kinds, and checks the nullability drift across all four language representations.
-
-mcp-name: io.github.astitvagarhewal-star/seam-mcp
+### From source
 
 ```bash
 git clone https://github.com/astitvagarhewal-star/seam-mcp.git
@@ -513,3 +484,13 @@ cargo test --workspace
 cargo build --release --workspace   # scripts/run-seam.sh needs a prebuilt binary
 bash scripts/demo.sh
 ```
+
+## Star History
+
+[![Star History Chart](https://api.star-history.com/svg?repos=astitvagarhewal-star/seam-mcp&type=Date)](https://star-history.com/#astitvagarhewal-star/seam-mcp&Date)
+
+## Contributing & License
+
+See [`CONTRIBUTING.md`](CONTRIBUTING.md), [`SECURITY.md`](SECURITY.md), and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). Licensed under [MIT](LICENSE).
+
+mcp-name: io.github.astitvagarhewal-star/seam-mcp
