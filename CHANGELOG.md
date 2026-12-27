@@ -6,6 +6,21 @@ All notable changes to seam-mcp are documented here. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- **CI exit-code gate:** `seam-mcp verify --fail-on <none|error|warning>` (default `none`) exits `1`
+  when a printed mismatch meets the threshold. Evaluation happens after `--paths` and `--severity`
+  filtering; the default behavior remains exit `0`.
+
+### Fixed
+
+- **Release workflow permissions:** `.github/workflows/release.yml` now requests `contents: write`,
+  so tag-triggered releases can create the GitHub Release and upload assets under read-only
+  repository defaults.
+- **Nullability documentation:** clarified that basic drift such as Go `*string` vs TypeScript
+  `string` is detected by a separate heuristic layer. Unified nullable representation in
+  `CanonicalType` remains tracked separately in #10.
+
 ## [0.2.0] — 2026-12-26
 
 ### Changed
@@ -40,8 +55,9 @@ All notable changes to seam-mcp are documented here. Format follows
     in library and server paths; MCP tools map it into structured error responses with a
     machine-readable `seam_error` kind.
   - Unified `ContractExtractor` trait for all languages; `CanonicalType` normalizes primitives,
-    arrays, maps, and nullability (`Option<T>`, `T | null`, `T | undefined`, SQL `NULL`, Go `*T`)
-    so the diff engine compares canonical types with deterministic ordering.
+    arrays, and maps so the diff engine compares canonical types with deterministic ordering.
+    Nullability is tracked separately by a heuristic `Nullability` layer (see #10 for unifying it
+    inside `CanonicalType`).
   - SQLite: WAL + `synchronous=NORMAL` + `busy_timeout=5000` on every connection (journal-mode
     switch is race-tolerant); all tree-sitter parsing and rusqlite work in the MCP server runs in
     `spawn_blocking` bounded by a semaphore sized to `available_parallelism()`; per-file
