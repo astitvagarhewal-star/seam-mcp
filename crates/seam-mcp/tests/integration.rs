@@ -950,3 +950,73 @@ fn verify_outputs_actionable_diagnostics_and_rejects_bad_severity() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn verify_fail_on_gates_exit_code_without_changing_default() {
+    let root = temp_fixture("fail_on");
+    let bin = env!("CARGO_BIN_EXE_seam-mcp");
+    let run = |args: &[&str]| {
+        std::process::Command::new(bin)
+            .args(["verify", "--root"])
+            .arg(&root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Default (no flag) keeps the historical exit-0 behavior even with mismatches.
+    let out = run(&[]);
+    assert_eq!(out.status.code(), Some(0), "default verify must exit 0");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("mismatch(es)"));
+
+    // Explicit `none` behaves the same.
+    let out = run(&["--fail-on", "none"]);
+    assert_eq!(out.status.code(), Some(0));
+
+    // Seeded fixture has errors → threshold `error` exits 1, output still printed.
+    let out = run(&["--fail-on", "error"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("mismatch(es)"));
+
+    // `warning` includes errors, so it also exits 1 on this fixture.
+    let out = run(&["--fail-on", "warning"]);
+    assert_eq!(out.status.code(), Some(1));
+
+    // After filtering to warnings only, threshold `error` is not met → exit 0.
+    let out = run(&["--severity", "warning", "--fail-on", "error"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("mismatch(es)"));
+
+    // Same filtered warnings meet threshold `warning` → exit 1.
+    let out = run(&["--severity", "warning", "--fail-on", "warning"]);
+    assert_eq!(out.status.code(), Some(1));
+
+    // Clean/empty repo exits 0 even with the strictest threshold.
+    let empty = std::env::temp_dir().join(format!(
+        "seam-mcp-test-{}-fail-on-empty",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&empty);
+    std::fs::create_dir_all(&empty).unwrap();
+    let out = std::process::Command::new(bin)
+        .args(["verify", "--root"])
+        .arg(&empty)
+        .args(["--fail-on", "warning"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("all seams intact"));
+
+    // Invalid threshold values are rejected by clap (usage error, non-zero).
+    let out = run(&["--fail-on", "bogus"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid value"));
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&empty);
+}

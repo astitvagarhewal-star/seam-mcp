@@ -289,7 +289,7 @@ impl ServerHandler for SeamServer {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> anyhow::Result<std::process::ExitCode> {
     // Stdout is the MCP JSON-RPC channel: logs go strictly to stderr.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -313,8 +313,9 @@ async fn main() -> anyhow::Result<()> {
             hook::run_hook_post_edit()?;
         }
         Cmd::Verify(args) => {
-            verify::run_verify(args)?;
+            let code = verify::run_verify(args)?;
+            return Ok(std::process::ExitCode::from(code as u8));
         }
     }
-    Ok(())
+    Ok(std::process::ExitCode::SUCCESS)
 }

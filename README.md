@@ -2,23 +2,19 @@
 
 # seam-mcp
 
-**Stop AI coding agents from silently breaking API, frontend, SQL, and `.env` contracts — in `7.8ms`.**  
+**Stop AI coding agents from silently breaking API, frontend, SQL, and `.env` contracts — in 7ms.**
 Single-binary Rust · local SQLite · zero cloud or API keys.
 
 [![Release](https://img.shields.io/github/v/release/astitvagarhewal-star/seam-mcp?style=for-the-badge&logo=github)](https://github.com/astitvagarhewal-star/seam-mcp/releases)
+[![crates.io](https://img.shields.io/crates/v/seam-mcp?style=for-the-badge&logo=rust)](https://crates.io/crates/seam-mcp)
 [![CI](https://img.shields.io/github/actions/workflow/status/astitvagarhewal-star/seam-mcp/ci.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white)](https://github.com/astitvagarhewal-star/seam-mcp/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green?style=for-the-badge&logo=opensourceinitiative&logoColor=white)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![MCP Registry](https://img.shields.io/badge/MCP_Registry-io.github.astitvagarhewal--star%2Fseam--mcp-2ea043?style=for-the-badge)](https://registry.modelcontextprotocol.io/)
 [![GitHub Stars](https://img.shields.io/github/stars/astitvagarhewal-star/seam-mcp?style=for-the-badge&logo=github)](https://github.com/astitvagarhewal-star/seam-mcp/stargazers)
-<!-- Enable after the first crates.io publish:
-[![crates.io](https://img.shields.io/crates/v/seam-mcp?style=for-the-badge&logo=rust)](https://crates.io/crates/seam-mcp)
--->
+[![Glama MCP server](https://glama.ai/mcp/servers/astitvagarhewal-star/seam-mcp/badges/score.svg)](https://glama.ai/mcp/servers/astitvagarhewal-star/seam-mcp)
 
-<!-- Demo GIF pending manual recording (docs/demo.gif, < 5 MB, ~760px wide):
-<img src="docs/demo.gif" alt="seam-mcp catching contract drift across models.rs, api.ts, and 002_drop_name.sql" width="760" />
--->
-*Demo GIF (`docs/demo.gif`) is pending manual recording from `brag/capture-demo.sh`.*
+The exact terminal output below is reproduced from [`examples/polyglot-commerce/`](examples/polyglot-commerce/) — no generated asset needed. Also listed on [Glama](https://glama.ai/mcp/servers/astitvagarhewal-star/seam-mcp).
 
 </div>
 
@@ -65,19 +61,19 @@ seam-mcp: 4 mismatch(es)
   fix: Align the wire type for `Order.total_cents` on both sides (e.g. serialize as a string, or convert at the boundary) (confidence: medium)
 ```
 
-> `verify` exits `0` even when mismatches are printed (mismatches are reported, not fatal) — use the printed count or `--json` output for CI gating. Warm verify is ~7.8ms locally; the first cold index takes ~140ms on these fixtures.
+> `verify` exits `0` by default even when mismatches are printed (`v0.2.0` behavior). The unreleased `v0.2.1` adds `--fail-on <none|error|warning>` (default `none`): it evaluates after `--paths`/`--severity` filtering and exits `1` when a printed report meets the threshold (`error` means any error remains; `warning` means any mismatch remains). `v0.2.0` does not recognize `--fail-on`; gate `v0.2.0` CI with the printed count or `--json`. Warm verify measured ~6.8ms in the release perf gate; the first cold index takes ~210ms on these fixtures.
 
 ## Quick Start
 
 ### 1. Prebuilt binary (recommended)
 
-Available once the `v0.2.0` GitHub Release is published; downloads the matching archive and verifies its published SHA-256:
+Installs the latest GitHub Release archive after verifying its published SHA-256 (Linux x64, macOS arm64/x64, Windows x64; `~/.local/bin` default, no root):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/astitvagarhewal-star/seam-mcp/main/scripts/install.sh | sh
 ```
 
-Pin a version or change the install directory (`~/.local/bin` by default, no root required):
+Pin a version or change the install directory:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/astitvagarhewal-star/seam-mcp/main/scripts/install.sh | SEAM_VERSION=0.2.0 sh
@@ -88,12 +84,16 @@ If `~/.local/bin` is not on your `PATH`, add it (`export PATH="$HOME/.local/bin:
 
 ### 2. Cargo
 
-Works on any Rust-supported platform (universal fallback):
+Works on any Rust-supported platform (universal fallback). `crates.io` currently publishes `0.2.0`; the upcoming `0.2.1` adds `--fail-on`:
+
+```bash
+cargo install seam-mcp
+```
+
+To try the unreleased `v0.2.1` branch from source before crates.io updates:
 
 ```bash
 cargo install --git https://github.com/astitvagarhewal-star/seam-mcp seam-mcp
-# Once published to crates.io:
-# cargo install seam-mcp
 ```
 
 ### 3. Claude Code plugin (Option B — includes post-edit guard hook)
@@ -241,8 +241,19 @@ All `paths` / `file` / `scope` filters must stay inside the workspace root; trav
 | Command | Description |
 | :--- | :--- |
 | `seam-mcp serve` | Run the MCP server over stdio (workspace root = current working directory, canonicalized). |
-| `seam-mcp verify --root <path> [--paths <p1,p2>] [--severity error\|warning] [--json]` | One-shot verification for CI/scripts. Exits 0 even when mismatches are reported; mismatches are printed (or emitted as JSON). |
+| `seam-mcp verify --root <path> [--paths <p1,p2>] [--severity error\|warning] [--fail-on none\|error\|warning] [--json]` | One-shot verification for CI/scripts. Exits `0` by default even when mismatches are printed. The unreleased `v0.2.1` adds `--fail-on error` / `--fail-on warning` (default `none`) to exit `1` when a post-filter match is printed; `v0.2.0` has no `--fail-on` and always exits `0`. |
 | `seam-mcp hook-post-edit` | One-shot Claude Code `PostToolUse` hook. Reads a JSON payload (`cwd`, `tool_input.file_path` or `tool_input.edits[].file_path`) from stdin, incrementally re-indexes only the edited files, and prints a short warning only when an error touches an edited file. Clean edits print nothing; diagnostics go to stderr. |
+
+### CI exit codes (`--fail-on`, v0.2.1+)
+
+`v0.2.0` exits `0` even when mismatches are printed. The unreleased `v0.2.1` adds `--fail-on <none|error|warning>` (default `none`), evaluated after `--paths`/`--severity` filtering:
+
+```bash
+seam-mcp verify --root . --fail-on error   # exit 1 if any error-severity mismatch remains
+seam-mcp verify --root . --fail-on warning # exit 1 if any mismatch remains
+```
+
+On `v0.2.0`, gate CI by parsing the printed count or `--json` output instead.
 
 `scripts/run-seam.sh` is a convenience launcher used by the demo: it resolves `seam-mcp` from `PATH`, then `target/release`, then `target/debug`, and never auto-builds.
 

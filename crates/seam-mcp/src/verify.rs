@@ -3,7 +3,7 @@
 use seam_core::db::Store;
 use seam_core::diff;
 use seam_core::index::canonical_root;
-use seam_core::ir::Mismatch;
+use seam_core::ir::{Mismatch, Severity};
 use std::path::PathBuf;
 
 #[derive(clap::Args)]
@@ -20,6 +20,30 @@ pub struct VerifyArgs {
     /// Emit JSON instead of text
     #[arg(long)]
     pub json: bool,
+    /// Exit with status 1 when a printed mismatch meets this severity threshold
+    /// (`none` preserves the historical always-exit-0 behavior)
+    #[arg(long, value_enum, default_value_t = FailOn::None)]
+    pub fail_on: FailOn,
+}
+
+/// Severity threshold that turns printed mismatches into a non-zero exit code.
+/// Applied after `--paths` / `--severity` filtering, so it reflects what is
+/// actually reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum FailOn {
+    None,
+    Error,
+    Warning,
+}
+
+impl FailOn {
+    pub fn triggered(self, mismatches: &[Mismatch]) -> bool {
+        match self {
+            FailOn::None => false,
+            FailOn::Error => mismatches.iter().any(|m| m.severity == Severity::Error),
+            FailOn::Warning => !mismatches.is_empty(),
+        }
+    }
 }
 
 /// Accepted `--severity` / MCP `severity` values. Invalid values are rejected
@@ -186,7 +210,7 @@ pub fn mismatch_diagnostic(m: &Mismatch) -> serde_json::Value {
     val
 }
 
-pub fn run_verify(args: VerifyArgs) -> anyhow::Result<()> {
+pub fn run_verify(args: VerifyArgs) -> anyhow::Result<i32> {
     let root = canonical_root(&args.root);
     if let Some(paths) = &args.paths {
         for p in paths {
@@ -236,5 +260,5 @@ pub fn run_verify(args: VerifyArgs) -> anyhow::Result<()> {
             println!("  fix: {fix} (confidence: {confidence})");
         }
     }
-    Ok(())
+    Ok(if args.fail_on.triggered(&mm) { 1 } else { 0 })
 }
