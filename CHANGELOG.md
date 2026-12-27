@@ -6,6 +6,8 @@ All notable changes to seam-mcp are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.2.1] — 2026-12-27
+
 ### Added
 
 - **CI exit-code gate:** `seam-mcp verify --fail-on <none|error|warning>` (default `none`) exits `1`
@@ -139,3 +141,4 @@ seam-guard skill) that detects cross-boundary wire-contract drift in full-stack 
 
 [0.1.0]: https://github.com/astitvagarhewal-star/seam-mcp/releases/tag/v0.1.0
 [0.2.0]: https://github.com/astitvagarhewal-star/seam-mcp/releases/tag/v0.2.0
+[0.2.1]: https://github.com/astitvagarhewal-star/seam-mcp/releases/tag/v0.2.1
