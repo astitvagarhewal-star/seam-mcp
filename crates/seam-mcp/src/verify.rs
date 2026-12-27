@@ -3,8 +3,8 @@
 use seam_core::db::Store;
 use seam_core::diff;
 use seam_core::index::canonical_root;
-use seam_core::ir::{Mismatch, Severity};
-use std::path::PathBuf;
+use seam_core::ir::{Mismatch, NodeRef, Severity};
+use std::path::{Path, PathBuf};
 
 #[derive(clap::Args)]
 pub struct VerifyArgs {
@@ -20,6 +20,10 @@ pub struct VerifyArgs {
     /// Emit JSON instead of text
     #[arg(long)]
     pub json: bool,
+    /// Output format: `text` (default), `json`, or `sarif` (SARIF v2.1.0).
+    /// `--json` is kept as a shorthand for `--format json`.
+    #[arg(long, value_enum)]
+    pub format: Option<OutputFormat>,
     /// Exit with status 1 when a printed mismatch meets this severity threshold
     /// (`none` preserves the historical always-exit-0 behavior)
     #[arg(long, value_enum, default_value_t = FailOn::None)]
@@ -42,6 +46,29 @@ impl FailOn {
             FailOn::None => false,
             FailOn::Error => mismatches.iter().any(|m| m.severity == Severity::Error),
             FailOn::Warning => !mismatches.is_empty(),
+        }
+    }
+}
+
+/// Output format for `verify`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum OutputFormat {
+    /// Human-readable text (default).
+    Text,
+    /// JSON array of diagnostics (same as `--json`).
+    Json,
+    /// SARIF v2.1.0 JSON for code-scanning and CI integrations.
+    Sarif,
+}
+
+impl VerifyArgs {
+    /// Resolve the effective output format. An explicit `--format` wins;
+    /// otherwise the legacy `--json` flag implies JSON; else human text.
+    pub fn output_format(&self) -> OutputFormat {
+        match self.format {
+            Some(f) => f,
+            None if self.json => OutputFormat::Json,
+            None => OutputFormat::Text,
         }
     }
 }
@@ -210,6 +237,116 @@ pub fn mismatch_diagnostic(m: &Mismatch) -> serde_json::Value {
     val
 }
 
+const SARIF_SCHEMA: &str = "https://json.schemastore.org/sarif-2.1.0.json";
+const SARIF_VERSION: &str = "2.1.0";
+
+/// Map a seam severity to the SARIF `level` vocabulary.
+fn sarif_level(sev: Severity) -> &'static str {
+    match sev {
+        Severity::Error => "error",
+        Severity::Warning => "warning",
+    }
+}
+
+/// Render a node file path as a workspace-relative, forward-slash artifact URI.
+/// Extracted paths are normally already relative; this defensively strips an
+/// absolute workspace root and normalizes Windows separators so URIs stay
+/// inside the workspace and use `/` as SARIF requires.
+fn artifact_uri(file: &str, root: &Path) -> String {
+    let p = Path::new(file);
+    let rel = if p.is_absolute() {
+        p.strip_prefix(root).unwrap_or(p)
+    } else {
+        p
+    };
+    rel.to_string_lossy().replace('\\', "/")
+}
+
+/// A SARIF physical location (artifact URI + start line) for one contract node.
+fn physical_location(node: &NodeRef, root: &Path) -> serde_json::Value {
+    serde_json::json!({
+        "artifactLocation": { "uri": artifact_uri(&node.file, root) },
+        "region": { "startLine": node.line }
+    })
+}
+
+/// Convert one mismatch into a SARIF result. The consumer/usage site is the
+/// primary location; when both sides exist, the opposite side (typically the
+/// producer) is reported in `relatedLocations`.
+fn sarif_result(m: &Mismatch, root: &Path) -> serde_json::Value {
+    let mut result = serde_json::json!({
+        "ruleId": m.kind.as_str(),
+        "level": sarif_level(m.severity),
+        "message": { "text": m.message.clone() },
+    });
+
+    let (primary, other): (Option<&NodeRef>, Option<&NodeRef>) = match (&m.consumer, &m.producer) {
+        (Some(c), Some(p)) => (Some(c), Some(p)),
+        (Some(c), None) => (Some(c), None),
+        (None, Some(p)) => (Some(p), None),
+        (None, None) => (None, None),
+    };
+
+    if let Some(node) = primary {
+        result["locations"] = serde_json::json!([{
+            "physicalLocation": physical_location(node, root)
+        }]);
+    }
+    if let Some(node) = other {
+        result["relatedLocations"] = serde_json::json!([{
+            "message": { "text": "producer" },
+            "physicalLocation": physical_location(node, root)
+        }]);
+    }
+    result
+}
+
+/// Build a SARIF v2.1.0 document for the reported mismatches. `results` is
+/// always present (possibly empty), so clean repos emit valid SARIF.
+fn build_sarif(mm: &[Mismatch], root: &Path) -> serde_json::Value {
+    // One rule descriptor per kind present. The rule level is the worst
+    // severity seen for that kind; each result still carries its own `level`.
+    let mut rule_error: std::collections::BTreeMap<String, bool> =
+        std::collections::BTreeMap::new();
+    for m in mm {
+        let id = m.kind.as_str().to_string();
+        let has_error = rule_error.entry(id).or_insert(false);
+        if m.severity == Severity::Error {
+            *has_error = true;
+        }
+    }
+    let rules: Vec<serde_json::Value> = rule_error
+        .iter()
+        .map(|(id, &has_error)| {
+            let level = if has_error { "error" } else { "warning" };
+            serde_json::json!({
+                "id": id.clone(),
+                "name": id.clone(),
+                "shortDescription": { "text": id.clone() },
+                "defaultConfiguration": { "level": level }
+            })
+        })
+        .collect();
+
+    let results: Vec<serde_json::Value> = mm.iter().map(|m| sarif_result(m, root)).collect();
+
+    serde_json::json!({
+        "$schema": SARIF_SCHEMA,
+        "version": SARIF_VERSION,
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "seam-mcp",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "informationUri": "https://github.com/astitvagarhewal-star/seam-mcp",
+                    "rules": rules
+                }
+            },
+            "results": results
+        }]
+    })
+}
+
 pub fn run_verify(args: VerifyArgs) -> anyhow::Result<i32> {
     let root = canonical_root(&args.root);
     if let Some(paths) = &args.paths {
@@ -231,33 +368,42 @@ pub fn run_verify(args: VerifyArgs) -> anyhow::Result<i32> {
     let mm = diff::path_filter(mm, &args.paths.clone().unwrap_or_default());
     let mm = diff::severity_filter(mm, args.severity.as_deref());
 
-    if args.json {
-        let diagnostics: Vec<serde_json::Value> = mm.iter().map(mismatch_diagnostic).collect();
-        println!("{}", serde_json::to_string_pretty(&diagnostics)?);
-    } else if mm.is_empty() {
-        println!(
-            "seam-mcp: all seams intact ({} nodes indexed, {changed} files changed)",
-            nodes.len()
-        );
-    } else {
-        println!("seam-mcp: {} mismatch(es)", mm.len());
-        for m in &mm {
-            println!(
-                "[{}] {} {}",
-                m.kind.as_str(),
-                m.severity.as_str(),
-                m.message
-            );
-            if let Some(p) = &m.producer {
-                println!("  producer: {}:{} ({})", p.file, p.line, p.name);
+    match args.output_format() {
+        OutputFormat::Sarif => {
+            let sarif = build_sarif(&mm, &root);
+            println!("{}", serde_json::to_string_pretty(&sarif)?);
+        }
+        OutputFormat::Json => {
+            let diagnostics: Vec<serde_json::Value> = mm.iter().map(mismatch_diagnostic).collect();
+            println!("{}", serde_json::to_string_pretty(&diagnostics)?);
+        }
+        OutputFormat::Text => {
+            if mm.is_empty() {
+                println!(
+                    "seam-mcp: all seams intact ({} nodes indexed, {changed} files changed)",
+                    nodes.len()
+                );
+            } else {
+                println!("seam-mcp: {} mismatch(es)", mm.len());
+                for m in &mm {
+                    println!(
+                        "[{}] {} {}",
+                        m.kind.as_str(),
+                        m.severity.as_str(),
+                        m.message
+                    );
+                    if let Some(p) = &m.producer {
+                        println!("  producer: {}:{} ({})", p.file, p.line, p.name);
+                    }
+                    if let Some(c) = &m.consumer {
+                        println!("  consumer: {}:{} ({})", c.file, c.line, c.name);
+                    }
+                    let (expected, actual, fix, confidence) = explain(m);
+                    println!("  expected: {expected}");
+                    println!("  actual: {actual}");
+                    println!("  fix: {fix} (confidence: {confidence})");
+                }
             }
-            if let Some(c) = &m.consumer {
-                println!("  consumer: {}:{} ({})", c.file, c.line, c.name);
-            }
-            let (expected, actual, fix, confidence) = explain(m);
-            println!("  expected: {expected}");
-            println!("  actual: {actual}");
-            println!("  fix: {fix} (confidence: {confidence})");
         }
     }
     Ok(if args.fail_on.triggered(&mm) { 1 } else { 0 })
