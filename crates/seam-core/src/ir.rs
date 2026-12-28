@@ -508,6 +508,7 @@ impl CanonicalType {
             "python" => CanonicalType::from_python(raw),
             "go" => CanonicalType::from_go(raw),
             "kotlin" => CanonicalType::from_kotlin(raw),
+            "swift" => CanonicalType::from_swift(raw),
             "sql" | "prisma" => CanonicalType::from_sql(raw),
             _ => CanonicalType::from_ts(raw),
         }
@@ -532,6 +533,75 @@ impl CanonicalType {
             "Map" | "MutableMap" | "HashMap" | "LinkedHashMap" => CanonicalType::Object,
             "Any" | "Object" => CanonicalType::Object,
             "Unit" | "Nothing" => CanonicalType::Null,
+            _ => CanonicalType::Unknown,
+        }
+    }
+
+    /// Swift/Apple: unwrap optionality (`?`/`!`/`Optional<T>`), collection sugar
+    /// (`[T]` arrays, `[K: V]` dictionaries) and generics to the head type; map
+    /// the Swift primitive/collection families. Optionality is a `Nullability`
+    /// concern, so the canonical wire type strips the markers.
+    pub fn from_swift(raw: &str) -> CanonicalType {
+        let mut t = raw.trim();
+
+        if let Some((head, inner)) = generic_parts(t, '<', '>') {
+            let name = last_type_segment(head);
+            if matches!(name, "Optional" | "ImplicitlyUnwrappedOptional") {
+                t = inner.trim();
+            }
+        }
+
+        loop {
+            if let Some(stripped) = t.strip_suffix('?') {
+                t = stripped.trim_end();
+            } else if let Some(stripped) = t.strip_suffix('!') {
+                t = stripped.trim_end();
+            } else {
+                break;
+            }
+        }
+
+        if let Some(rest) = t.strip_prefix('[') {
+            let mut depth = 1i32;
+            let mut dictionary = false;
+            for b in rest.bytes() {
+                match b {
+                    b'[' | b'(' | b'<' => depth += 1,
+                    b']' | b')' | b'>' => {
+                        if depth > 0 {
+                            depth -= 1;
+                        }
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    b':' if depth == 1 => dictionary = true,
+                    _ => {}
+                }
+            }
+            return if dictionary {
+                CanonicalType::Object
+            } else {
+                CanonicalType::Array
+            };
+        }
+
+        let head: String = t
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+            .collect();
+        let head = head.rsplit('.').next().unwrap_or("");
+        match head {
+            "String" | "Substring" | "Character" | "Uuid" | "UUID" | "Date" | "URL" | "Data"
+            | "NSString" => CanonicalType::String,
+            "Bool" | "ObjCBool" => CanonicalType::Boolean,
+            "Int" | "Int8" | "Int16" | "Int32" | "Int64" | "UInt" | "UInt8" | "UInt16"
+            | "UInt32" | "UInt64" | "Double" | "Float" | "Float16" | "CGFloat" | "Decimal"
+            | "NSNumber" | "NSInteger" => CanonicalType::Number,
+            "Array" | "ContiguousArray" | "Set" | "NSArray" | "OrderedSet" => CanonicalType::Array,
+            "Dictionary" | "NSDictionary" | "Map" => CanonicalType::Object,
+            "Any" | "AnyObject" | "AnyHashable" | "NSObject" => CanonicalType::Object,
+            "NSNull" | "Void" => CanonicalType::Null,
             _ => CanonicalType::Unknown,
         }
     }
@@ -965,8 +1035,8 @@ impl Nullability {
                     Nullability::Required
                 }
             }
-            "kotlin" => {
-                // `String?` / `List<T>?` are nullable; no `?` means required.
+            "kotlin" | "swift" => {
+                // `String?` / `List<T>?` / `[Item]?` are nullable; no `?` means required.
                 if ty.trim().contains('?') {
                     Nullability::Optional
                 } else {
