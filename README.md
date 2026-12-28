@@ -61,7 +61,7 @@ seam-mcp: 4 mismatch(es)
   fix: Align the wire type for `Order.total_cents` on both sides (e.g. serialize as a string, or convert at the boundary) (confidence: medium)
 ```
 
-> `verify` exits `0` by default even when mismatches are printed (`v0.2.0` behavior). The unreleased `v0.2.1` adds `--fail-on <none|error|warning>` (default `none`): it evaluates after `--paths`/`--severity` filtering and exits `1` when a printed report meets the threshold (`error` means any error remains; `warning` means any mismatch remains). `v0.2.0` does not recognize `--fail-on`; gate `v0.2.0` CI with the printed count or `--json`. Warm verify measured ~6.8ms in the release perf gate; the first cold index takes ~210ms on these fixtures.
+> `verify` exits `0` by default even when mismatches are printed. Since `v0.2.1`, `--fail-on <none|error|warning>` (default `none`) evaluates after `--paths`/`--severity` filtering and exits `1` when a printed report meets the threshold (`error` means any error remains; `warning` means any mismatch remains). Earlier `v0.2.0` releases do not recognize `--fail-on`; gate `v0.2.0` CI with the printed count or `--json`. Warm verify measured ~6.8ms in the release perf gate; the first cold index takes ~210ms on these fixtures.
 
 ## Quick Start
 
@@ -76,7 +76,7 @@ curl -fsSL https://raw.githubusercontent.com/astitvagarhewal-star/seam-mcp/main/
 Pin a version or change the install directory:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/astitvagarhewal-star/seam-mcp/main/scripts/install.sh | SEAM_VERSION=0.2.0 sh
+curl -fsSL https://raw.githubusercontent.com/astitvagarhewal-star/seam-mcp/main/scripts/install.sh | SEAM_VERSION=0.2.1 sh
 curl -fsSL https://raw.githubusercontent.com/astitvagarhewal-star/seam-mcp/main/scripts/install.sh | INSTALL_DIR="$HOME/.local/bin" sh
 ```
 
@@ -84,16 +84,16 @@ If `~/.local/bin` is not on your `PATH`, add it (`export PATH="$HOME/.local/bin:
 
 ### 2. Cargo
 
-Works on any Rust-supported platform (universal fallback). `crates.io` currently publishes `0.2.0`; the upcoming `0.2.1` adds `--fail-on`:
+Works on any Rust-supported platform (universal fallback). `crates.io` publishes `0.2.1`, which adds `--fail-on`:
 
 ```bash
 cargo install seam-mcp
 ```
 
-To try the unreleased `v0.2.1` branch from source before crates.io updates:
+To install a specific release tag from source instead:
 
 ```bash
-cargo install --git https://github.com/astitvagarhewal-star/seam-mcp seam-mcp
+cargo install --git https://github.com/astitvagarhewal-star/seam-mcp --tag v0.2.1 seam-mcp
 ```
 
 ### 3. Claude Code plugin (Option B — includes post-edit guard hook)
@@ -241,21 +241,44 @@ All `paths` / `file` / `scope` filters must stay inside the workspace root; trav
 | Command | Description |
 | :--- | :--- |
 | `seam-mcp serve` | Run the MCP server over stdio (workspace root = current working directory, canonicalized). |
-| `seam-mcp verify --root <path> [--paths <p1,p2>] [--severity error\|warning] [--fail-on none\|error\|warning] [--json]` | One-shot verification for CI/scripts. Exits `0` by default even when mismatches are printed. The unreleased `v0.2.1` adds `--fail-on error` / `--fail-on warning` (default `none`) to exit `1` when a post-filter match is printed; `v0.2.0` has no `--fail-on` and always exits `0`. |
+| `seam-mcp verify --root <path> [--paths <p1,p2>] [--severity error\|warning] [--fail-on none\|error\|warning] [--json]` | One-shot verification for CI/scripts. Exits `0` by default even when mismatches are printed. Since `v0.2.1`, `--fail-on error` / `--fail-on warning` (default `none`) exits `1` when a post-filter match is printed; `v0.2.0` has no `--fail-on` and always exits `0`. |
 | `seam-mcp hook-post-edit` | One-shot Claude Code `PostToolUse` hook. Reads a JSON payload (`cwd`, `tool_input.file_path` or `tool_input.edits[].file_path`) from stdin, incrementally re-indexes only the edited files, and prints a short warning only when an error touches an edited file. Clean edits print nothing; diagnostics go to stderr. |
 
 ### CI exit codes (`--fail-on`, v0.2.1+)
 
-`v0.2.0` exits `0` even when mismatches are printed. The unreleased `v0.2.1` adds `--fail-on <none|error|warning>` (default `none`), evaluated after `--paths`/`--severity` filtering:
+As of `v0.2.1`, `--fail-on <none|error|warning>` (default `none`) is evaluated after `--paths`/`--severity` filtering:
 
 ```bash
 seam-mcp verify --root . --fail-on error   # exit 1 if any error-severity mismatch remains
 seam-mcp verify --root . --fail-on warning # exit 1 if any mismatch remains
 ```
 
-On `v0.2.0`, gate CI by parsing the printed count or `--json` output instead.
+On `v0.2.0` or earlier, `verify` always exits `0`; gate CI by parsing the printed count or `--json` output instead.
 
 `scripts/run-seam.sh` is a convenience launcher used by the demo: it resolves `seam-mcp` from `PATH`, then `target/release`, then `target/debug`, and never auto-builds.
+
+### SARIF output (`--format sarif`, GitHub Code Scanning)
+
+`seam-mcp verify` emits SARIF v2.1.0 JSON for GitHub Code Scanning and other SARIF consumers. `--format sarif` runs after the `--paths` / `--severity` filters and prints the document to stdout before any `--fail-on` non-zero exit code, so CI can both upload the report and gate the build. `--json` and `--format json` keep emitting the existing diagnostic array; an explicit `--format` wins over the legacy `--json` flag.
+
+```bash
+seam-mcp verify --root . --format sarif --fail-on error > seam.sarif || true
+```
+
+Each result sets the stable `ruleId` (`FIELD_REMOVED`, `MISSING_ENV_KEY`, `TYPE_MISMATCH`, ...), the SARIF `level` (`error` / `warning`), a workspace-relative forward-slash `artifactLocation.uri` with `region.startLine` for the consumer/primary site, and `relatedLocations` for the producer/other side. A clean repository emits `"results": []`.
+
+Minimal GitHub Actions upload:
+
+```yaml
+- name: Install seam-mcp
+  run: curl -fsSL https://raw.githubusercontent.com/astitvagarhewal-star/seam-mcp/main/scripts/install.sh | sh
+- name: Verify and emit SARIF
+  run: seam-mcp verify --root . --format sarif --fail-on error > seam.sarif || true
+- name: Upload SARIF to GitHub Code Scanning
+  uses: github/codeql-action/upload-sarif@v3
+  with:
+    sarif_file: seam.sarif
+```
 
 ### Supported Extractors (`seam-core`)
 
@@ -442,11 +465,11 @@ components:
 
 Semantics:
 
-- **Comment forms:** directives are recognized inside `//` / `/* ... */` (TypeScript/JavaScript, Rust, Go, GraphQL, JSON-with-comments), `#` (Python, Ruby-style config/YAML), `--` (SQL), and `/* ... */` (SQL, proto). A standalone directive comment also works on its own line regardless of the language's comment marker.
+- **Comment forms:** directives are recognized inside `//` / `/* ... */` (TypeScript/JavaScript, Rust, Go, Prisma, GraphQL, JSON-with-comments), `#` (Python, `.env`, docker-compose/YAML, Ruby-style config), `--` (SQL), and `/* ... */` (SQL, proto). A standalone directive comment also works on its own line regardless of the language's comment marker.
 - **Inline directive:** suppresses the contract node anchored to that line (field, property, column, enum value, schema record/definition, message/enum declaration, `DROP TABLE`, `ALTER` action).
 - **Standalone directive:** a comment-only line containing `seam-ignore` suppresses its own line **and** the next line. This covers Rust attributes stacked above a field (`// seam-ignore` followed by `#[serde(rename = ...)]`), multi-line column/field declarations, and GraphQL/Protobuf declarations.
 - Directives are recognized only inside real comments, never inside string literals (e.g. `label: "foo // seam-ignore"` still emits the field); `#[...]`/`#![...]` Rust attributes are not comments, and quoted SQL identifiers/strings are skipped by the comment scanner.
-- Supported extractors: TypeScript/JavaScript (interfaces, Express/Next routes, Zod/Valibot runtime schemas, Drizzle columns/enums, Kysely tables/columns), Rust (Serde/Validator structs and fields, SeaORM entities/fields, Diesel `table!` tables/columns), Python (Pydantic/`TypedDict`/`@dataclass`, SQLAlchemy, Django, Tortoise models), Go structs/ORM models, SQL DDL/migrations (`CREATE TABLE`/`ALTER`/`CREATE TYPE`/`DROP TABLE`), GraphQL SDL (types, fields, enums, scalars/unions), OpenAPI JSON/YAML (schemas and properties), Protobuf (messages, fields, enums, enum values, oneofs), and JSON Schema / Avro (definitions, records, fields). `.env`/compose files and Prisma schemas do not currently honor `seam-ignore`.
+- Supported extractors: TypeScript/JavaScript (interfaces, Express/Next routes, Zod/Valibot runtime schemas, Drizzle columns/enums, Kysely tables/columns), Rust (Serde/Validator structs and fields, SeaORM entities/fields, Diesel `table!` tables/columns), Python (Pydantic/`TypedDict`/`@dataclass`, SQLAlchemy, Django, Tortoise models), Go structs/ORM models, SQL DDL/migrations (`CREATE TABLE`/`ALTER`/`CREATE TYPE`/`DROP TABLE`), GraphQL SDL (types, fields, enums, scalars/unions), OpenAPI JSON/YAML (schemas and properties), Protobuf (messages, fields, enums, enum values, oneofs), JSON Schema / Avro (definitions, records, fields), env/compose config (`.env` and docker-compose `environment:` keys — `KEY=v # seam-ignore`, or a standalone `# seam-ignore` on the line above), and Prisma models (`field String // seam-ignore`, or a standalone `// seam-ignore` above an `@map` field).
 
 ## Safety & Local-Only Guarantees
 

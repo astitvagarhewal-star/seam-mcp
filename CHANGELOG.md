@@ -6,6 +6,10 @@ All notable changes to seam-mcp are documented here. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- **MCP Registry publishing workflow:** `.github/workflows/publish-mcp.yml` publishes `server.json` via GitHub OIDC on release tags and manual dispatch (pinned `mcp-publisher` v1.8.42 with Sigstore verification).
+
 ## [0.2.1] — 2026-12-27
 
 ### Added
