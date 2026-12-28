@@ -257,6 +257,29 @@ On `v0.2.0` or earlier, `verify` always exits `0`; gate CI by parsing the printe
 
 `scripts/run-seam.sh` is a convenience launcher used by the demo: it resolves `seam-mcp` from `PATH`, then `target/release`, then `target/debug`, and never auto-builds.
 
+### SARIF output (`--format sarif`, GitHub Code Scanning)
+
+`seam-mcp verify` emits SARIF v2.1.0 JSON for GitHub Code Scanning and other SARIF consumers. `--format sarif` runs after the `--paths` / `--severity` filters and prints the document to stdout before any `--fail-on` non-zero exit code, so CI can both upload the report and gate the build. `--json` and `--format json` keep emitting the existing diagnostic array; an explicit `--format` wins over the legacy `--json` flag.
+
+```bash
+seam-mcp verify --root . --format sarif --fail-on error > seam.sarif || true
+```
+
+Each result sets the stable `ruleId` (`FIELD_REMOVED`, `MISSING_ENV_KEY`, `TYPE_MISMATCH`, ...), the SARIF `level` (`error` / `warning`), a workspace-relative forward-slash `artifactLocation.uri` with `region.startLine` for the consumer/primary site, and `relatedLocations` for the producer/other side. A clean repository emits `"results": []`.
+
+Minimal GitHub Actions upload:
+
+```yaml
+- name: Install seam-mcp
+  run: curl -fsSL https://raw.githubusercontent.com/astitvagarhewal-star/seam-mcp/main/scripts/install.sh | sh
+- name: Verify and emit SARIF
+  run: seam-mcp verify --root . --format sarif --fail-on error > seam.sarif || true
+- name: Upload SARIF to GitHub Code Scanning
+  uses: github/codeql-action/upload-sarif@v3
+  with:
+    sarif_file: seam.sarif
+```
+
 ### Supported Extractors (`seam-core`)
 
 11 extractor modules in `crates/seam-core/src/extract/` cover 14+ languages/formats:
