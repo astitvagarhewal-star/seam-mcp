@@ -12,7 +12,7 @@
 //! lowercased model name). Regex-based like the SQL extractor: dependable for
 //! schema files and cheap to run per edit.
 
-use crate::extract::util::line_of;
+use crate::extract::util::{line_of, IgnoreLines};
 use crate::extract::ContractExtractor;
 use crate::index::Lang;
 use crate::ir::{ContractNode, NodeKind};
@@ -126,6 +126,7 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
         .map(|cap| group(cap, 1))
         .collect();
     let enums = enum_names(text);
+    let ignores = IgnoreLines::parse(text);
     for cap in RE_MODEL.captures_iter(text) {
         let model = group(&cap, 1);
         let open = group_end(&cap, 0).saturating_sub(1); // position of '{'
@@ -142,6 +143,11 @@ pub fn extract(file: &str, text: &str, out: &mut Vec<ContractNode>) {
             // skip block attributes (@@...) — RE_FIELD requires an identifier then a
             // type token, which @@ lines don't match, but be explicit anyway
             if RE_BLOCK_ATTR.is_match(group(&fcap, 0)) {
+                continue;
+            }
+            // `field String // seam-ignore` or a standalone `// seam-ignore`
+            // directly above the field (IgnoreLines marks directive + next line).
+            if ignores.is_ignored(fline.max(line)) {
                 continue;
             }
             let rest = group(&fcap, 2);

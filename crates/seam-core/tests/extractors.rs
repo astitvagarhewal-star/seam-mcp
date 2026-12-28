@@ -253,6 +253,117 @@ model User {
 }
 
 #[test]
+fn env_and_compose_seam_ignore_suppress_keys() {
+    // .env: inline directive, standalone preceding directive, and a negative
+    // case where the directive text lives inside a quoted value.
+    let env_src =
+        "KEEP=1\nSECRET=shh # seam-ignore\n# seam-ignore\nHIDDEN=2\nQUOTED=\"x # seam-ignore\"\n";
+    let nodes = extract_file(".env", env_src);
+    let keys: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::EnvKey)
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(
+        keys.contains(&"KEEP"),
+        "unignored key must remain: {keys:?}"
+    );
+    assert!(
+        keys.contains(&"QUOTED"),
+        "directive text inside a quoted value must not suppress: {keys:?}"
+    );
+    assert!(
+        !keys.contains(&"SECRET"),
+        "inline seam-ignore must suppress the key: {keys:?}"
+    );
+    assert!(
+        !keys.contains(&"HIDDEN"),
+        "standalone seam-ignore must suppress the next key: {keys:?}"
+    );
+    assert!(
+        !nodes
+            .iter()
+            .any(|n| n.name.contains("shh") || n.detail.contains("shh")),
+        "env values must never be extracted into nodes: {nodes:?}"
+    );
+
+    // docker-compose map form: inline + standalone preceding directives.
+    let yml_map = "services:\n  app:\n    environment:\n      KEEP: ok\n      SECRET: val # seam-ignore\n      # seam-ignore\n      HIDDEN: val\n";
+    let nodes = extract_file("docker-compose.yml", yml_map);
+    let keys: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::EnvKey)
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(
+        keys.contains(&"KEEP"),
+        "compose map unignored key: {keys:?}"
+    );
+    assert!(
+        !keys.contains(&"SECRET"),
+        "compose map inline seam-ignore must suppress: {keys:?}"
+    );
+    assert!(
+        !keys.contains(&"HIDDEN"),
+        "compose map preceding seam-ignore must suppress: {keys:?}"
+    );
+
+    // docker-compose list form (`- KEY=value`).
+    let yml_list = "services:\n  app:\n    environment:\n      - KEEP=1\n      - SECRET=val # seam-ignore\n      # seam-ignore\n      - HIDDEN=2\n";
+    let nodes = extract_file("docker-compose.yml", yml_list);
+    let keys: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::EnvKey)
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(
+        keys.contains(&"KEEP"),
+        "compose list unignored key: {keys:?}"
+    );
+    assert!(
+        !keys.contains(&"SECRET"),
+        "compose list inline seam-ignore must suppress: {keys:?}"
+    );
+    assert!(
+        !keys.contains(&"HIDDEN"),
+        "compose list preceding seam-ignore must suppress: {keys:?}"
+    );
+}
+
+#[test]
+fn prisma_seam_ignore_suppresses_fields() {
+    let schema = r#"
+model User {
+  id          Int     @id
+  visible     String
+  token       String  // seam-ignore
+  // seam-ignore
+  hiddenToken String? @map("hidden_token")
+  @@map("users")
+}
+"#;
+    let nodes = extract_file("prisma/schema.prisma", schema);
+    let cols: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Column)
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(cols.contains(&"users.id"), "id remains: {cols:?}");
+    assert!(
+        cols.contains(&"users.visible"),
+        "visible field remains: {cols:?}"
+    );
+    assert!(
+        !cols.contains(&"users.token"),
+        "inline // seam-ignore must suppress the field: {cols:?}"
+    );
+    assert!(
+        !cols.contains(&"users.hidden_token"),
+        "preceding // seam-ignore must suppress the @map field: {cols:?}"
+    );
+}
+
+#[test]
 fn python_fastapi_flask_pydantic_env_sql() {
     let src = r#"
 from fastapi import FastAPI
