@@ -5,6 +5,7 @@
 //! to `_value` at `split_once('=')` and dropped immediately — it never enters
 //! a `ContractNode`, SQLite, or any MCP tool payload.
 
+use crate::extract::util::IgnoreLines;
 use crate::extract::ContractExtractor;
 use crate::index::Lang;
 use crate::ir::{ContractNode, NodeKind};
@@ -31,9 +32,15 @@ impl ContractExtractor for EnvExtractor {
 
 /// `.env` / `.env.example`: KEY=VALUE lines (values are never stored — secrets stay out of the index).
 pub fn extract_env_file(file: &str, text: &str, out: &mut Vec<ContractNode>) {
+    let ignores = IgnoreLines::parse(text);
     for (i, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // Inline `KEY=v # seam-ignore` or a standalone `# seam-ignore` on the
+        // line above (IgnoreLines marks both the directive and the next line).
+        if ignores.is_ignored(i as u32 + 1) {
             continue;
         }
         let line = match line.strip_prefix("export") {
@@ -131,6 +138,7 @@ fn split_flow_items(s: &str) -> Vec<&str> {
 /// YAML (docker-compose etc.): keys under any `environment:` block, including
 /// inline `environment: [A=1, B=2]` / `environment: {A: 1}` forms.
 pub fn extract_yaml_file(file: &str, text: &str, out: &mut Vec<ContractNode>) {
+    let ignores = IgnoreLines::parse(text);
     let mut env_indent: Option<usize> = None;
     for (i, line) in text.lines().enumerate() {
         if let Some(cap) = RE_ENV_HEADER.captures(line) {
@@ -154,7 +162,7 @@ pub fn extract_yaml_file(file: &str, text: &str, out: &mut Vec<ContractNode>) {
                             item.split_once(':').map(|(k, _)| k).unwrap_or(item)
                         };
                         let key = raw_key.trim().trim_matches(|c| c == '"' || c == '\'');
-                        if RE_ENV_KEY.is_match(key) {
+                        if RE_ENV_KEY.is_match(key) && !ignores.is_ignored(i as u32 + 1) {
                             out.push(ContractNode::new(
                                 NodeKind::EnvKey,
                                 "yaml",
@@ -181,15 +189,18 @@ pub fn extract_yaml_file(file: &str, text: &str, out: &mut Vec<ContractNode>) {
             continue;
         }
         if let Some(key) = parse_compose_env_key(line) {
-            out.push(ContractNode::new(
-                NodeKind::EnvKey,
-                "yaml",
-                file,
-                i as u32 + 1,
-                key,
-                "compose".to_string(),
-                String::new(),
-            ));
+            let line_no = i as u32 + 1;
+            if !ignores.is_ignored(line_no) {
+                out.push(ContractNode::new(
+                    NodeKind::EnvKey,
+                    "yaml",
+                    file,
+                    line_no,
+                    key,
+                    "compose".to_string(),
+                    String::new(),
+                ));
+            }
         }
     }
 }
