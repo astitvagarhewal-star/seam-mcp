@@ -507,8 +507,32 @@ impl CanonicalType {
             "rust" => CanonicalType::from_rust(raw),
             "python" => CanonicalType::from_python(raw),
             "go" => CanonicalType::from_go(raw),
+            "kotlin" => CanonicalType::from_kotlin(raw),
             "sql" | "prisma" => CanonicalType::from_sql(raw),
             _ => CanonicalType::from_ts(raw),
+        }
+    }
+
+    /// Kotlin/JVM: strip nullable `?` and generics to the head type;
+    /// `List`/`Set`/`Array`/`Map` and the JVM primitive/wrapper families.
+    pub fn from_kotlin(raw: &str) -> CanonicalType {
+        let t = raw.trim();
+        let head: String = t
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+            .collect();
+        let head = head.rsplit('.').next().unwrap_or("");
+        match head {
+            "String" | "CharSequence" | "Char" | "Uuid" => CanonicalType::String,
+            "Boolean" => CanonicalType::Boolean,
+            "Int" | "Long" | "Short" | "Byte" | "Double" | "Float" | "Number" | "BigDecimal"
+            | "BigInteger" => CanonicalType::Number,
+            "List" | "MutableList" | "Set" | "MutableSet" | "Array" | "Collection" | "Iterable"
+            | "Sequence" => CanonicalType::Array,
+            "Map" | "MutableMap" | "HashMap" | "LinkedHashMap" => CanonicalType::Object,
+            "Any" | "Object" => CanonicalType::Object,
+            "Unit" | "Nothing" => CanonicalType::Null,
+            _ => CanonicalType::Unknown,
         }
     }
 
@@ -936,6 +960,14 @@ impl Nullability {
                 let t = ty.trim();
                 // *T is optional, T is required
                 if t.starts_with('*') {
+                    Nullability::Optional
+                } else {
+                    Nullability::Required
+                }
+            }
+            "kotlin" => {
+                // `String?` / `List<T>?` are nullable; no `?` means required.
+                if ty.trim().contains('?') {
                     Nullability::Optional
                 } else {
                     Nullability::Required

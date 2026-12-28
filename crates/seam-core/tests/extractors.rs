@@ -253,6 +253,122 @@ model User {
 }
 
 #[test]
+fn kotlin_data_class_fields_nullability_and_generics() {
+    let src = r#"
+package com.shop
+
+data class OrderItem(val sku: String, val quantity: Int, val unitPriceCents: Long?)
+
+data class Order(
+    val id: String,
+    val totalAmount: Long,
+    val couponCode: String?,
+    val items: List<OrderItem>,
+    val metadata: Map<String, Int> = emptyMap(),
+)
+
+class PlainUser {
+    val name: String = ""
+    var age: Int? = null
+}
+"#;
+    let nodes = extract_file("models/Order.kt", src);
+    let fields: Vec<(&str, &str, &str)> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::JsonField)
+        .map(|n| (n.name.as_str(), n.shape.as_str(), n.detail.as_str()))
+        .collect();
+    let names: Vec<&str> = fields.iter().map(|(n, _, _)| *n).collect();
+    for expected in [
+        "OrderItem.sku",
+        "OrderItem.quantity",
+        "Order.id",
+        "Order.totalAmount",
+        "Order.couponCode",
+        "Order.items",
+        "Order.metadata",
+        "PlainUser.name",
+        "PlainUser.age",
+    ] {
+        assert!(names.contains(&expected), "missing {expected}: {names:?}");
+    }
+    let detail = |field: &str| -> &str {
+        fields
+            .iter()
+            .find(|(n, _, _)| *n == field)
+            .map(|(_, _, d)| *d)
+            .unwrap_or("")
+    };
+    assert!(
+        detail("Order.couponCode").contains("String?"),
+        "nullable: {:?}",
+        fields
+    );
+    assert!(
+        detail("Order.items").contains("List<OrderItem>"),
+        "generic list: {:?}",
+        fields
+    );
+    // The comma inside Map<String, Int> must not truncate the generic type.
+    assert!(
+        detail("Order.metadata").contains("Map<String, Int>"),
+        "generic map with comma: {:?}",
+        fields
+    );
+    assert!(
+        detail("PlainUser.age").contains("Int?"),
+        "var nullable: {:?}",
+        fields
+    );
+}
+
+#[test]
+fn kotlin_seam_ignore_suppresses_fields() {
+    let src = r#"
+data class Secret(
+    val visible: String,
+    val token: String? // seam-ignore
+    // seam-ignore
+    val hidden: Long,
+)
+"#;
+    let nodes = extract_file("Secret.kt", src);
+    let fields: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::JsonField)
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(
+        fields.contains(&"Secret.visible"),
+        "unignored field: {fields:?}"
+    );
+    assert!(
+        !fields.contains(&"Secret.token"),
+        "inline seam-ignore: {fields:?}"
+    );
+    assert!(
+        !fields.contains(&"Secret.hidden"),
+        "preceding seam-ignore: {fields:?}"
+    );
+}
+
+#[test]
+fn kotlin_adversarial_input_does_not_panic() {
+    let bad = "data class Broken(val a: String, val b: List<Map<String, Int>>?, val c\n\
+               // seam-ignore\n val x: String? // seam-ignore\n object : \x00 ((( ,,, ???";
+    let _ = extract_file("Broken.kt", bad);
+    let truncated = "data class Order(val id: String, val items: List<";
+    let _ = extract_file("Truncated.kt", truncated);
+    let only_comment = "// val fake: String?\n/* val also: Long */\n";
+    let nodes = extract_file("Comments.kt", only_comment);
+    assert!(
+        !nodes.iter().any(|n| n.kind == NodeKind::JsonField),
+        "comment-only input must not emit fields: {:?}",
+        nodes.iter().map(|n| &n.name).collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn env_and_compose_seam_ignore_suppress_keys() {
     // .env: inline directive, standalone preceding directive, and a negative
     // case where the directive text lives inside a quoted value.

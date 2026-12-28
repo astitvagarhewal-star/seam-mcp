@@ -16,6 +16,7 @@ pub mod env;
 pub mod go;
 pub mod graphql;
 pub mod json_schema;
+pub mod kotlin;
 pub mod openapi;
 pub mod prisma;
 pub mod proto;
@@ -48,6 +49,7 @@ pub fn extractor_for(lang: Lang) -> Option<&'static dyn ContractExtractor> {
     static PYTHON: python::PythonExtractor = python::PythonExtractor;
     static GO: go::GoExtractor = go::GoExtractor;
     static PRISMA: prisma::PrismaExtractor = prisma::PrismaExtractor;
+    static KOTLIN: kotlin::KotlinExtractor = kotlin::KotlinExtractor;
     match lang {
         Lang::Ts => Some(&TS),
         Lang::Js => Some(&JS),
@@ -58,6 +60,7 @@ pub fn extractor_for(lang: Lang) -> Option<&'static dyn ContractExtractor> {
         Lang::Python => Some(&PYTHON),
         Lang::Go => Some(&GO),
         Lang::Prisma => Some(&PRISMA),
+        Lang::Kotlin => Some(&KOTLIN),
     }
 }
 
