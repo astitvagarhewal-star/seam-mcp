@@ -15,6 +15,7 @@ pub enum Lang {
     Python,
     Go,
     Prisma,
+    Kotlin,
 }
 
 impl Lang {
@@ -29,6 +30,7 @@ impl Lang {
             Lang::Python => "python",
             Lang::Go => "go",
             Lang::Prisma => "prisma",
+            Lang::Kotlin => "kotlin",
         }
     }
 }
@@ -52,6 +54,8 @@ pub fn lang_for(path: &Path) -> Option<Lang> {
         Some("py") => Some(Lang::Python),
         Some("go") => Some(Lang::Go),
         Some("prisma") => Some(Lang::Prisma),
+        // `.kts` Gradle/Kotlin build scripts are intentionally not indexed.
+        Some("kt") => Some(Lang::Kotlin),
         _ => None,
     }
 }
