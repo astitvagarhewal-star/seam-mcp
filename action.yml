@@ -1,0 +1,105 @@
+name: seam-mcp verify
+description: Install seam-mcp and run cross-boundary wire-contract drift verification (optionally emitting SARIF for GitHub Code Scanning).
+author: astitvagarhewal-star
+branding:
+  icon: check-circle
+  color: blue
+
+inputs:
+  version:
+    description: "seam-mcp release version to install (e.g. 0.2.1), or 'latest'."
+    required: false
+    default: latest
+  root:
+    description: "Repository root to scan."
+    required: false
+    default: "."
+  paths:
+    description: "Comma-separated list of repo-relative paths to restrict the scan."
+    required: false
+    default: ""
+  severity:
+    description: "Filter by severity: 'error' or 'warning' (empty = all)."
+    required: false
+    default: ""
+  fail-on:
+    description: "Exit 1 when a printed mismatch meets this threshold: none | error | warning."
+    required: false
+    default: "none"
+  format:
+    description: "Output format: text | json | sarif. 'json' uses the legacy --json flag (works on 0.2.x); 'sarif' requires a seam-mcp release that includes the SARIF output feature."
+    required: false
+    default: "text"
+  output:
+    description: "Optional file to also write the report to (for example seam.sarif)."
+    required: false
+    default: ""
+  install-dir:
+    description: "Directory to install the seam-mcp binary into (defaults to a temp dir)."
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Install seam-mcp and verify
+      shell: bash
+      env:
+        INPUT_VERSION: "${{ inputs['version'] }}"
+        INPUT_ROOT: "${{ inputs['root'] }}"
+        INPUT_PATHS: "${{ inputs['paths'] }}"
+        INPUT_SEVERITY: "${{ inputs['severity'] }}"
+        INPUT_FAIL_ON: "${{ inputs['fail-on'] }}"
+        INPUT_FORMAT: "${{ inputs['format'] }}"
+        INPUT_OUTPUT: "${{ inputs['output'] }}"
+        INPUT_INSTALL_DIR: "${{ inputs['install-dir'] }}"
+        ACTION_PATH: "${{ github.action_path }}"
+      run: |
+        set -euo pipefail
+
+        if [ -n "$INPUT_INSTALL_DIR" ]; then
+          INSTALL_DIR="$INPUT_INSTALL_DIR"
+          mkdir -p "$INSTALL_DIR"
+        else
+          INSTALL_DIR="$(mktemp -d)"
+        fi
+
+        SEAM_VERSION="$INPUT_VERSION" INSTALL_DIR="$INSTALL_DIR" \
+          sh "$ACTION_PATH/scripts/install.sh"
+
+        BIN="$INSTALL_DIR/seam-mcp"
+        if [ ! -x "$BIN" ]; then
+          echo "seam-mcp binary not found at $BIN after install" >&2
+          exit 1
+        fi
+
+        set -- verify --root "$INPUT_ROOT"
+        if [ -n "$INPUT_PATHS" ]; then
+          set -- "$@" --paths "$INPUT_PATHS"
+        fi
+        if [ -n "$INPUT_SEVERITY" ]; then
+          set -- "$@" --severity "$INPUT_SEVERITY"
+        fi
+
+        case "$INPUT_FORMAT" in
+          ""|text)
+            : ;;
+          json)
+            set -- "$@" --json ;;
+          sarif)
+            set -- "$@" --format sarif ;;
+          *)
+            echo "Unsupported format: $INPUT_FORMAT (expected text|json|sarif)" >&2
+            exit 2 ;;
+        esac
+
+        if [ -n "$INPUT_FAIL_ON" ]; then
+          set -- "$@" --fail-on "$INPUT_FAIL_ON"
+        fi
+
+        echo "+ seam-mcp $*"
+        if [ -n "$INPUT_OUTPUT" ]; then
+          "$BIN" "$@" | tee "$INPUT_OUTPUT"
+        else
+          "$BIN" "$@"
+        fi

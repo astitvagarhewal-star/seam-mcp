@@ -1,0 +1,51 @@
+# Example GitHub Actions workflow for seam-mcp.
+# Copy to .github/workflows/seam.yml in the repository you want to check.
+#
+# The `verify` job works with the current seam-mcp 0.2.x release.
+# The `code-scanning` job uploads SARIF; `format: sarif` requires a seam-mcp
+# release that includes the SARIF output feature (branch feat/sarif-export).
+
+name: seam-mcp verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Contract drift gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run seam-mcp verify
+        uses: astitvagarhewal-star/seam-mcp@main
+        with:
+          root: .
+          fail-on: error
+
+  code-scanning:
+    name: SARIF to GitHub Code Scanning
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify and emit SARIF
+        id: seam
+        continue-on-error: true
+        uses: astitvagarhewal-star/seam-mcp@main
+        with:
+          root: .
+          format: sarif
+          fail-on: error
+          output: seam.sarif
+      - name: Upload SARIF to GitHub Code Scanning
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: seam.sarif
