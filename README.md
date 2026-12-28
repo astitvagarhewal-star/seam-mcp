@@ -61,7 +61,7 @@ seam-mcp: 4 mismatch(es)
   fix: Align the wire type for `Order.total_cents` on both sides (e.g. serialize as a string, or convert at the boundary) (confidence: medium)
 ```
 
-> `verify` exits `0` by default even when mismatches are printed (`v0.2.0` behavior). The unreleased `v0.2.1` adds `--fail-on <none|error|warning>` (default `none`): it evaluates after `--paths`/`--severity` filtering and exits `1` when a printed report meets the threshold (`error` means any error remains; `warning` means any mismatch remains). `v0.2.0` does not recognize `--fail-on`; gate `v0.2.0` CI with the printed count or `--json`. Warm verify measured ~6.8ms in the release perf gate; the first cold index takes ~210ms on these fixtures.
+> `verify` exits `0` by default even when mismatches are printed. Since `v0.2.1`, `--fail-on <none|error|warning>` (default `none`) evaluates after `--paths`/`--severity` filtering and exits `1` when a printed report meets the threshold (`error` means any error remains; `warning` means any mismatch remains). Earlier `v0.2.0` releases do not recognize `--fail-on`; gate `v0.2.0` CI with the printed count or `--json`. Warm verify measured ~6.8ms in the release perf gate; the first cold index takes ~210ms on these fixtures.
 
 ## Quick Start
 
@@ -76,7 +76,7 @@ curl -fsSL https://raw.githubusercontent.com/astitvagarhewal-star/seam-mcp/main/
 Pin a version or change the install directory:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/astitvagarhewal-star/seam-mcp/main/scripts/install.sh | SEAM_VERSION=0.2.0 sh
+curl -fsSL https://raw.githubusercontent.com/astitvagarhewal-star/seam-mcp/main/scripts/install.sh | SEAM_VERSION=0.2.1 sh
 curl -fsSL https://raw.githubusercontent.com/astitvagarhewal-star/seam-mcp/main/scripts/install.sh | INSTALL_DIR="$HOME/.local/bin" sh
 ```
 
@@ -84,16 +84,16 @@ If `~/.local/bin` is not on your `PATH`, add it (`export PATH="$HOME/.local/bin:
 
 ### 2. Cargo
 
-Works on any Rust-supported platform (universal fallback). `crates.io` currently publishes `0.2.0`; the upcoming `0.2.1` adds `--fail-on`:
+Works on any Rust-supported platform (universal fallback). `crates.io` publishes `0.2.1`, which adds `--fail-on`:
 
 ```bash
 cargo install seam-mcp
 ```
 
-To try the unreleased `v0.2.1` branch from source before crates.io updates:
+To install a specific release tag from source instead:
 
 ```bash
-cargo install --git https://github.com/astitvagarhewal-star/seam-mcp seam-mcp
+cargo install --git https://github.com/astitvagarhewal-star/seam-mcp --tag v0.2.1 seam-mcp
 ```
 
 ### 3. Claude Code plugin (Option B — includes post-edit guard hook)
@@ -241,19 +241,19 @@ All `paths` / `file` / `scope` filters must stay inside the workspace root; trav
 | Command | Description |
 | :--- | :--- |
 | `seam-mcp serve` | Run the MCP server over stdio (workspace root = current working directory, canonicalized). |
-| `seam-mcp verify --root <path> [--paths <p1,p2>] [--severity error\|warning] [--fail-on none\|error\|warning] [--json]` | One-shot verification for CI/scripts. Exits `0` by default even when mismatches are printed. The unreleased `v0.2.1` adds `--fail-on error` / `--fail-on warning` (default `none`) to exit `1` when a post-filter match is printed; `v0.2.0` has no `--fail-on` and always exits `0`. |
+| `seam-mcp verify --root <path> [--paths <p1,p2>] [--severity error\|warning] [--fail-on none\|error\|warning] [--json]` | One-shot verification for CI/scripts. Exits `0` by default even when mismatches are printed. Since `v0.2.1`, `--fail-on error` / `--fail-on warning` (default `none`) exits `1` when a post-filter match is printed; `v0.2.0` has no `--fail-on` and always exits `0`. |
 | `seam-mcp hook-post-edit` | One-shot Claude Code `PostToolUse` hook. Reads a JSON payload (`cwd`, `tool_input.file_path` or `tool_input.edits[].file_path`) from stdin, incrementally re-indexes only the edited files, and prints a short warning only when an error touches an edited file. Clean edits print nothing; diagnostics go to stderr. |
 
 ### CI exit codes (`--fail-on`, v0.2.1+)
 
-`v0.2.0` exits `0` even when mismatches are printed. The unreleased `v0.2.1` adds `--fail-on <none|error|warning>` (default `none`), evaluated after `--paths`/`--severity` filtering:
+As of `v0.2.1`, `--fail-on <none|error|warning>` (default `none`) is evaluated after `--paths`/`--severity` filtering:
 
 ```bash
 seam-mcp verify --root . --fail-on error   # exit 1 if any error-severity mismatch remains
 seam-mcp verify --root . --fail-on warning # exit 1 if any mismatch remains
 ```
 
-On `v0.2.0`, gate CI by parsing the printed count or `--json` output instead.
+On `v0.2.0` or earlier, `verify` always exits `0`; gate CI by parsing the printed count or `--json` output instead.
 
 `scripts/run-seam.sh` is a convenience launcher used by the demo: it resolves `seam-mcp` from `PATH`, then `target/release`, then `target/debug`, and never auto-builds.
 
