@@ -4,11 +4,16 @@ All notable changes to seam-mcp are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.3.0] — 2026-12-30
 
 ### Added
 
-- **MCP Registry publishing workflow:** `.github/workflows/publish-mcp.yml` publishes `server.json` via GitHub OIDC on release tags and manual dispatch (pinned `mcp-publisher` v1.8.42 with Sigstore verification).
+- **SARIF v2.1.0 export:** `seam-mcp verify --format sarif` emits GitHub Code Scanning results with primary/related locations and error/warning level mapping; SARIF is still printed when `--fail-on` trips (#19, closes #9).
+- **`seam-ignore` for env/compose and Prisma:** suppress specific env/compose and Prisma findings with `seam-ignore` directives (inline or on the preceding line); string literals containing the directive are not treated as comments (#20, closes #15).
+- **Kotlin extractor:** JVM data-class / DTO contracts (`.kt`) participate in cross-language drift and nullability detection (#21, closes #11).
+- **Swift extractor:** Codable model contracts (`.swift`) participate in cross-language drift detection (#23, closes #12).
+- **Composite GitHub Action:** `action.yml` plus a CI/SARIF example run `seam-mcp verify` in workflows and upload results to GitHub Code Scanning (#22).
+- **MCP Registry publishing workflow:** `.github/workflows/publish-mcp.yml` publishes `server.json` via GitHub OIDC on release tags and manual dispatch (pinned `mcp-publisher` v1.8.42 with Sigstore verification) (#17).
 
 ## [0.2.1] — 2026-12-27
 
@@ -146,3 +151,4 @@ seam-guard skill) that detects cross-boundary wire-contract drift in full-stack 
 [0.1.0]: https://github.com/astitvagarhewal-star/seam-mcp/releases/tag/v0.1.0
 [0.2.0]: https://github.com/astitvagarhewal-star/seam-mcp/releases/tag/v0.2.0
 [0.2.1]: https://github.com/astitvagarhewal-star/seam-mcp/releases/tag/v0.2.1
+[0.3.0]: https://github.com/astitvagarhewal-star/seam-mcp/releases/tag/v0.3.0
