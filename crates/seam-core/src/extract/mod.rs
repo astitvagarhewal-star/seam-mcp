@@ -23,6 +23,7 @@ pub mod proto;
 pub mod python;
 pub mod rust;
 pub mod sql;
+pub mod swift;
 pub mod ts;
 pub(crate) mod util;
 
@@ -50,6 +51,7 @@ pub fn extractor_for(lang: Lang) -> Option<&'static dyn ContractExtractor> {
     static GO: go::GoExtractor = go::GoExtractor;
     static PRISMA: prisma::PrismaExtractor = prisma::PrismaExtractor;
     static KOTLIN: kotlin::KotlinExtractor = kotlin::KotlinExtractor;
+    static SWIFT: swift::SwiftExtractor = swift::SwiftExtractor;
     match lang {
         Lang::Ts => Some(&TS),
         Lang::Js => Some(&JS),
@@ -61,6 +63,7 @@ pub fn extractor_for(lang: Lang) -> Option<&'static dyn ContractExtractor> {
         Lang::Go => Some(&GO),
         Lang::Prisma => Some(&PRISMA),
         Lang::Kotlin => Some(&KOTLIN),
+        Lang::Swift => Some(&SWIFT),
     }
 }
 

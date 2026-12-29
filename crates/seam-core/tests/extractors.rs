@@ -369,6 +369,128 @@ fn kotlin_adversarial_input_does_not_panic() {
 }
 
 #[test]
+fn swift_codable_fields_nullability_and_generics() {
+    let src = r#"
+struct OrderItem: Codable {
+    let sku: String
+    let quantity: Int
+    let unitPriceCents: Int64?
+}
+
+struct Order: Decodable {
+    let id: String
+    let totalAmount: Int64
+    let couponCode: String?
+    let items: [OrderItem]
+    let metadata: [String: Int] = [:]
+}
+
+final class PlainUser: Encodable {
+    var name: String = ""
+    var age: Int? = nil
+}
+"#;
+    let nodes = extract_file("Models/Order.swift", src);
+    let fields: Vec<(&str, &str, &str)> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::JsonField)
+        .map(|n| (n.name.as_str(), n.shape.as_str(), n.detail.as_str()))
+        .collect();
+    let names: Vec<&str> = fields.iter().map(|(n, _, _)| *n).collect();
+    for expected in [
+        "OrderItem.sku",
+        "OrderItem.quantity",
+        "OrderItem.unitPriceCents",
+        "Order.id",
+        "Order.totalAmount",
+        "Order.couponCode",
+        "Order.items",
+        "Order.metadata",
+        "PlainUser.name",
+        "PlainUser.age",
+    ] {
+        assert!(names.contains(&expected), "missing {expected}: {names:?}");
+    }
+    let detail = |field: &str| -> &str {
+        fields
+            .iter()
+            .find(|(n, _, _)| *n == field)
+            .map(|(_, _, d)| *d)
+            .unwrap_or("")
+    };
+    assert!(
+        detail("Order.couponCode").contains("String?"),
+        "nullable: {:?}",
+        fields
+    );
+    assert!(
+        detail("Order.items").contains("[OrderItem]"),
+        "array sugar: {:?}",
+        fields
+    );
+    assert!(
+        detail("Order.metadata").contains("[String: Int]"),
+        "dict sugar with colon/comma: {:?}",
+        fields
+    );
+    assert!(
+        detail("PlainUser.age").contains("Int?"),
+        "var nullable: {:?}",
+        fields
+    );
+}
+
+#[test]
+fn swift_seam_ignore_suppresses_fields() {
+    let src = r#"
+struct Secret: Codable {
+    let visible: String
+    let token: String? // seam-ignore
+    // seam-ignore
+    let hidden: Int64
+}
+"#;
+    let nodes = extract_file("Secret.swift", src);
+    let fields: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::JsonField)
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(
+        fields.contains(&"Secret.visible"),
+        "unignored field: {fields:?}"
+    );
+    assert!(
+        !fields.contains(&"Secret.token"),
+        "inline seam-ignore: {fields:?}"
+    );
+    assert!(
+        !fields.contains(&"Secret.hidden"),
+        "preceding seam-ignore: {fields:?}"
+    );
+}
+
+#[test]
+fn swift_adversarial_input_does_not_panic() {
+    let bad = r#"struct Broken { let a: String; let b: [String: [Int?]]?; let c
+        // seam-ignore
+        let x: String? // seam-ignore
+        class : ((( ,,, ??? [ { < ???"#;
+    let _ = extract_file("Broken.swift", bad);
+    let truncated = r#"struct Order { let id: String; let items: ["#;
+    let _ = extract_file("Truncated.swift", truncated);
+    let only_comment = r#"// let fake: String?
+/* var also: Int */
+"#;
+    let nodes = extract_file("Comments.swift", only_comment);
+    assert!(
+        !nodes.iter().any(|n| n.kind == NodeKind::JsonField),
+        "comment-only input must not emit fields: {:?}",
+        nodes.iter().map(|n| &n.name).collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn env_and_compose_seam_ignore_suppress_keys() {
     // .env: inline directive, standalone preceding directive, and a negative
     // case where the directive text lives inside a quoted value.
