@@ -3,7 +3,7 @@ readme = "../../README.md"
 name = "seam-mcp"
 description = "Single-binary MCP server + Claude Code plugin detecting cross-boundary wire-contract drift"
 edition.workspace = true
-version = "0.2.1"
+version = "0.3.0"
 license.workspace = true
 authors.workspace = true
 repository = "https://github.com/astitvagarhewal-star/seam-mcp"
@@ -15,7 +15,7 @@ name = "seam-mcp"
 path = "src/main.rs"
 
 [dependencies]
-seam-core = { package = "seam-mcp-core", path = "../seam-core", version = "0.2.1" }
+seam-core = { package = "seam-mcp-core", path = "../seam-core", version = "0.3.0" }
 rmcp.workspace = true
 rmcp-macros.workspace = true
 schemars.workspace = true
